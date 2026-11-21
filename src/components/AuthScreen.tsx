@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, MapPin, Phone, ShieldCheck, User } from 'lucide-react';
+import { Eye, EyeOff, Lock, ShieldCheck, User } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api.ts';
 import { VELVORA_LOGO_PATH } from '../types/pos.ts';
 import type { AuthUser } from '../types/pos.ts';
@@ -18,7 +18,6 @@ interface AuthScreenProps {
 
 export function AuthScreen({
   needsSetup,
-  envPasscodeActive,
   storeInfo,
   onAuthenticated,
 }: AuthScreenProps) {
@@ -73,31 +72,18 @@ export function AuthScreen({
             <h1 className="font-display text-3xl sm:text-4xl font-semibold tracking-tight text-[#2B1D1B]">
               {storeInfo.storeName}
             </h1>
-            <p className="text-sm text-[#6E5A56] mt-1">{storeInfo.tagline}</p>
-            <div className="mt-3 flex flex-col items-center gap-1 text-xs text-[#6E5A56]">
-              <span className="inline-flex items-center gap-1.5">
-                <MapPin className="w-3.5 h-3.5 text-[#6B1E33] shrink-0" />
-                <span>{storeInfo.address}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-[#2B1D1B]">
-                <Phone className="w-3.5 h-3.5 text-[#6B1E33] shrink-0" />
-                <span>{storeInfo.phone}</span>
-              </span>
-            </div>
           </div>
 
           {/* Form Header */}
           <div className="pt-6 pb-4">
             <h2 className="font-display text-2xl font-semibold text-[#2B1D1B]">
-              {needsSetup ? 'Create Owner Admin Account' : 'Staff Sign In'}
+              {needsSetup ? 'Create Owner Admin Account' : 'Sign In'}
             </h2>
-            <p className="text-sm text-[#6E5A56] mt-1">
-              {needsSetup
-                ? 'Set your primary Admin credentials to unlock VelVora POS and add Salesperson accounts.'
-                : envPasscodeActive
-                  ? 'Sign in with your Admin or Salesperson username and password.'
-                  : 'Enter your assigned username and password to open your register.'}
-            </p>
+            {needsSetup && (
+              <p className="text-sm text-[#6E5A56] mt-1">
+                Set your primary Admin credentials to unlock VelVora POS and add Salesperson accounts.
+              </p>
+            )}
           </div>
 
           {error && (
@@ -207,7 +193,7 @@ export function AuthScreen({
       </div>
 
       <footer className="text-center text-xs text-[#6E5A56] pt-6">
-        {storeInfo.storeName} Point of Sale · {storeInfo.address}
+        {storeInfo.storeName} Point of Sale
       </footer>
     </div>
   );

@@ -20,6 +20,8 @@ import {
 } from './src/types/pos.ts';
 import type {
   AnalyticsReport,
+  AuditLogAction,
+  AuditLogEntry,
   AuthUser,
   Bill,
   BillItem,
@@ -118,6 +120,53 @@ function parseStoredPermissions(role: UserRole, rawJson: unknown): PagePermissio
   return [...SALESPERSON_DEFAULT_PERMISSIONS];
 }
 
+// ---- Audit Log Helpers ----
+function recordAuditLog(params: {
+  action: AuditLogAction;
+  entityType: string;
+  entityId?: string | number | null;
+  entityLabel: string;
+  details: string;
+  actor: AuthUser;
+}): void {
+  db.prepare(
+    `INSERT INTO audit_logs (
+      action, entity_type, entity_id, entity_label, details,
+      actor_id, actor_username, actor_name, actor_role
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.action,
+    params.entityType,
+    params.entityId != null ? String(params.entityId) : '',
+    cleanStr(params.entityLabel, 160),
+    cleanStr(params.details, 500),
+    params.actor.id,
+    params.actor.username,
+    params.actor.displayName,
+    params.actor.roleLabel || params.actor.role
+  );
+}
+
+function mapAuditLog(row: Record<string, unknown>): AuditLogEntry {
+  const rawCreated = String(row.created_at ?? '');
+  const isoCreated = rawCreated && !rawCreated.includes('T')
+    ? `${rawCreated.replace(' ', 'T')}Z`
+    : rawCreated;
+  return {
+    id: Number(row.id),
+    action: String(row.action),
+    entityType: String(row.entity_type),
+    entityId: String(row.entity_id ?? ''),
+    entityLabel: String(row.entity_label ?? ''),
+    details: String(row.details ?? ''),
+    actorId: row.actor_id != null ? Number(row.actor_id) : null,
+    actorUsername: String(row.actor_username ?? ''),
+    actorName: String(row.actor_name ?? ''),
+    actorRole: String(row.actor_role ?? ''),
+    createdAt: isoCreated,
+  };
+}
+
 // ---- Row Mappers ----
 function mapUser(row: Record<string, unknown>): AuthUser {
   const role: UserRole = row.role === 'admin' ? 'admin' : 'salesperson';
@@ -147,6 +196,7 @@ function mapSettings(row: Record<string, unknown>): StoreSettings {
     receiptFooter: String(row.receipt_footer),
     printerName: String(row.printer_name),
     hasBridgeToken: Boolean(row.bridge_token_hash),
+    barcodeScannerEnabled: Number(row.barcode_scanner_enabled) === 1,
   };
 }
 
@@ -354,6 +404,14 @@ function requirePermission(perm: PagePermission) {
   };
 }
 
+function requireOwnerAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.authUser || req.authUser.role !== 'admin') {
+    res.status(403).json({ error: 'Only the Owner / Admin can change this setting.' });
+    return;
+  }
+  next();
+}
+
 function requireAnyPermission(perms: PagePermission[]) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.authUser || !perms.some((p) => hasPermission(req.authUser, p))) {
@@ -544,9 +602,9 @@ app.post('/api/users', requireAuth, requirePermission('staff'), (req: AuthedRequ
         ? sanitizePermissions(req.body.permissions)
         : [...SALESPERSON_DEFAULT_PERMISSIONS];
 
-  // Prevent non-admin staff managers from granting privileges they don't hold or 'staff'
+  // Prevent non-admin staff managers from granting privileges they don't hold or admin-only permissions
   if (actor.role !== 'admin') {
-    permissions = permissions.filter((p) => p !== 'staff' && actor.permissions.includes(p));
+    permissions = permissions.filter((p) => p !== 'staff' && p !== 'audit-log' && actor.permissions.includes(p));
   }
 
   const roleLabel =
@@ -582,7 +640,16 @@ app.post('/api/users', requireAuth, requirePermission('staff'), (req: AuthedRequ
     const row = db
       .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
       .get(info.lastInsertRowid) as Record<string, unknown>;
-    res.status(201).json({ user: mapUser(row) });
+    const createdUser = mapUser(row);
+    recordAuditLog({
+      action: 'staff_created',
+      entityType: 'user',
+      entityId: createdUser.id,
+      entityLabel: `${createdUser.displayName} (@${createdUser.username})`,
+      details: `Created ${createdUser.roleLabel} account with ${createdUser.permissions.length} page permission(s).`,
+      actor,
+    });
+    res.status(201).json({ user: createdUser });
   } catch {
     res.status(409).json({ error: 'Username already exists.' });
   }
@@ -632,7 +699,7 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
         : currentPermissions;
 
   if (actor.role !== 'admin' && Array.isArray(req.body?.permissions)) {
-    nextPermissions = nextPermissions.filter((p) => p !== 'staff' && actor.permissions.includes(p));
+    nextPermissions = nextPermissions.filter((p) => p !== 'staff' && p !== 'audit-log' && actor.permissions.includes(p));
   }
 
   if (role !== 'admin' && nextPermissions.length === 0) {
@@ -690,7 +757,29 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
   const updated = db
     .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
     .get(id) as Record<string, unknown>;
-  res.json({ user: mapUser(updated) });
+  const updatedUser = mapUser(updated);
+  const changes: string[] = [];
+  if (String(existing.role_label || '') !== updatedUser.roleLabel || existing.role !== updatedUser.role) {
+    changes.push(`role -> ${updatedUser.roleLabel}`);
+  }
+  if (Number(existing.active) !== (updatedUser.active ? 1 : 0)) {
+    changes.push(updatedUser.active ? 'reactivated' : 'disabled');
+  }
+  if (newPassword) {
+    changes.push('password reset');
+  }
+  if (Array.isArray(req.body?.permissions)) {
+    changes.push(`${updatedUser.permissions.length} permission(s)`);
+  }
+  recordAuditLog({
+    action: 'staff_updated',
+    entityType: 'user',
+    entityId: updatedUser.id,
+    entityLabel: `${updatedUser.displayName} (@${updatedUser.username})`,
+    details: changes.length > 0 ? `Updated staff account: ${changes.join(', ')}.` : 'Updated staff account details.',
+    actor,
+  });
+  res.json({ user: updatedUser });
 });
 
 app.delete('/api/users/:id', requireAuth, requirePermission('staff'), (req: AuthedRequest, res: Response) => {
@@ -704,8 +793,8 @@ app.delete('/api/users/:id', requireAuth, requirePermission('staff'), (req: Auth
     res.status(400).json({ error: 'You cannot delete your own active session account.' });
     return;
   }
-  const existing = db.prepare('SELECT role, active FROM users WHERE id = ?').get(id) as
-    | { role: string; active: number }
+  const existing = db.prepare('SELECT username, display_name, role, role_label, active FROM users WHERE id = ?').get(id) as
+    | { username: string; display_name: string; role: string; role_label: string; active: number }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'User not found.' });
@@ -725,6 +814,14 @@ app.delete('/api/users/:id', requireAuth, requirePermission('staff'), (req: Auth
     }
   }
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  recordAuditLog({
+    action: 'staff_deleted',
+    entityType: 'user',
+    entityId: id,
+    entityLabel: `${existing.display_name} (@${existing.username})`,
+    details: `Deleted ${existing.role_label || existing.role} staff account.`,
+    actor,
+  });
   res.json({ deleted: true });
 });
 
@@ -802,13 +899,26 @@ app.post('/api/products', requireAuth, requirePermission('manage-products'), (re
   }
 });
 
-app.put('/api/products/:id', requireAuth, requirePermission('manage-products'), (req: Request, res: Response) => {
+app.put('/api/products/:id', requireAuth, requirePermission('manage-products'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'Invalid product ID.' });
     return;
   }
-  const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+  const existing = db
+    .prepare('SELECT id, name, sku, stock, retail_price, wholesale_price, cost_price FROM products WHERE id = ?')
+    .get(id) as
+    | {
+        id: number;
+        name: string;
+        sku: string;
+        stock: number;
+        retail_price: number;
+        wholesale_price: number;
+        cost_price: number;
+      }
+    | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Product not found.' });
     return;
@@ -840,6 +950,40 @@ app.put('/api/products/:id', requireAuth, requirePermission('manage-products'), 
        WHERE id = ?`
     ).run(sku, name, category, size, color, rack, retailPrice, wholesalePrice, costPrice, stock, lowStockThreshold, id);
 
+    if (stock !== existing.stock) {
+      const diff = stock - existing.stock;
+      const sign = diff > 0 ? `+${diff}` : String(diff);
+      recordAuditLog({
+        action: 'stock_adjusted',
+        entityType: 'product',
+        entityId: id,
+        entityLabel: `${name} (${sku})`,
+        details: `Stock edited from ${existing.stock} to ${stock} (${sign} units).`,
+        actor,
+      });
+    }
+
+    const priceNotes: string[] = [];
+    if (retailPrice !== existing.retail_price) {
+      priceNotes.push(`Retail ${existing.retail_price} -> ${retailPrice}`);
+    }
+    if (wholesalePrice !== existing.wholesale_price) {
+      priceNotes.push(`Wholesale ${existing.wholesale_price} -> ${wholesalePrice}`);
+    }
+    if (costPrice !== existing.cost_price) {
+      priceNotes.push(`Cost ${existing.cost_price} -> ${costPrice}`);
+    }
+    if (priceNotes.length > 0) {
+      recordAuditLog({
+        action: 'product_updated',
+        entityType: 'product',
+        entityId: id,
+        entityLabel: `${name} (${sku})`,
+        details: `Price updated: ${priceNotes.join(', ')}.`,
+        actor,
+      });
+    }
+
     const row = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as Record<string, unknown>;
     res.json({ product: mapProduct(row) });
   } catch {
@@ -847,35 +991,91 @@ app.put('/api/products/:id', requireAuth, requirePermission('manage-products'), 
   }
 });
 
-app.patch('/api/products/:id/stock', requireAuth, requirePermission('manage-products'), (req: Request, res: Response) => {
+app.patch('/api/products/:id/stock', requireAuth, requirePermission('manage-products'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const id = Number(req.params.id);
   const delta = Number(req.body?.delta);
   if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(delta)) {
     res.status(400).json({ error: 'Invalid stock adjustment.' });
     return;
   }
-  const existing = db.prepare('SELECT stock FROM products WHERE id = ?').get(id) as { stock: number } | undefined;
+  const existing = db.prepare('SELECT name, sku, stock FROM products WHERE id = ?').get(id) as
+    | { name: string; sku: string; stock: number }
+    | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Product not found.' });
     return;
   }
   const nextStock = Math.max(0, existing.stock + delta);
   db.prepare("UPDATE products SET stock = ?, updated_at = datetime('now') WHERE id = ?").run(nextStock, id);
+  const appliedDelta = nextStock - existing.stock;
+  if (appliedDelta !== 0) {
+    const sign = appliedDelta > 0 ? `+${appliedDelta}` : String(appliedDelta);
+    recordAuditLog({
+      action: 'stock_adjusted',
+      entityType: 'product',
+      entityId: id,
+      entityLabel: `${existing.name} (${existing.sku})`,
+      details: `Quick stock adjustment: ${existing.stock} -> ${nextStock} (${sign} units).`,
+      actor,
+    });
+  }
   const row = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as Record<string, unknown>;
   res.json({ product: mapProduct(row) });
 });
 
-app.delete('/api/products/:id', requireAuth, requirePermission('manage-products'), (req: Request, res: Response) => {
+app.delete('/api/products/:id', requireAuth, requirePermission('manage-products'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'Invalid product ID.' });
     return;
   }
-  const result = db.prepare('DELETE FROM products WHERE id = ?').run(id);
-  if (result.changes === 0) {
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!password) {
+    res.status(400).json({ error: 'Account password is required to delete a product.' });
+    return;
+  }
+
+  const envPasscode = getEnvAdminPasscode();
+  let passwordValid = false;
+
+  if (envPasscode.length > 0 && actor.username === 'admin') {
+    passwordValid = safeEqualString(password, envPasscode);
+  } else {
+    const userRow = db
+      .prepare('SELECT password_hash, active FROM users WHERE id = ?')
+      .get(actor.id) as { password_hash: string; active: number } | undefined;
+    if (userRow && Number(userRow.active) === 1) {
+      passwordValid = verifyPassword(password, String(userRow.password_hash));
+    }
+  }
+
+  if (!passwordValid) {
+    res.status(403).json({ error: 'Incorrect password. Product was not deleted.' });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT name, sku, category, size, color, stock FROM products WHERE id = ?')
+    .get(id) as
+    | { name: string; sku: string; category: string; size: string; color: string; stock: number }
+    | undefined;
+  if (!existing) {
     res.status(404).json({ error: 'Product not found.' });
     return;
   }
+
+  db.prepare('DELETE FROM products WHERE id = ?').run(id);
+  recordAuditLog({
+    action: 'product_deleted',
+    entityType: 'product',
+    entityId: id,
+    entityLabel: `${existing.name} (${existing.sku})`,
+    details: `Deleted ${existing.category} · ${existing.size} · ${existing.color} (last stock: ${existing.stock}).`,
+    actor,
+  });
   res.json({ deleted: true });
 });
 
@@ -1220,7 +1420,8 @@ app.delete('/api/bills/:id', requireAuth, requirePermission('hold'), (req: Reque
   res.json({ deleted: true });
 });
 
-app.post('/api/bills/:id/cancel', requireAuth, requirePermission('manage-bills'), (req: Request, res: Response) => {
+app.post('/api/bills/:id/cancel', requireAuth, requirePermission('manage-bills'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'Invalid bill ID.' });
@@ -1253,10 +1454,21 @@ app.post('/api/bills/:id/cancel', requireAuth, requirePermission('manage-bills')
   });
   tx();
 
+  const cur = getSettingsRow().currencySymbol || 'Rs.';
+  recordAuditLog({
+    action: 'bill_cancelled',
+    entityType: 'bill',
+    entityId: bill.id,
+    entityLabel: bill.billNumber,
+    details: `Cancelled bill for ${bill.customerName} (${cur} ${bill.grandTotal.toLocaleString()}, ${bill.items.length} line item(s) restored to stock).`,
+    actor,
+  });
+
   res.json({ bill: loadBillWithItems(id) });
 });
 
-app.post('/api/bills/:id/settle', requireAuth, requireAnyPermission(['history', 'customers', 'manage-bills']), (req: Request, res: Response) => {
+app.post('/api/bills/:id/settle', requireAuth, requireAnyPermission(['history', 'customers', 'manage-bills']), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const id = Number(req.params.id);
   const amount = cleanNum(req.body?.amount, 0);
   if (!Number.isInteger(id) || id <= 0 || amount <= 0) {
@@ -1288,6 +1500,17 @@ app.post('/api/bills/:id/settle', requireAuth, requireAnyPermission(['history', 
     }
   });
   tx();
+
+  const cur = getSettingsRow().currencySymbol || 'Rs.';
+  const remaining = Math.max(0, Number((bill.creditAmount - applied).toFixed(2)));
+  recordAuditLog({
+    action: 'credit_settled',
+    entityType: 'bill',
+    entityId: bill.id,
+    entityLabel: bill.billNumber,
+    details: `Collected ${cur} ${applied.toLocaleString()} credit from ${bill.customerName} (remaining due: ${cur} ${remaining.toLocaleString()}).`,
+    actor,
+  });
 
   res.json({ bill: loadBillWithItems(id) });
 });
@@ -1672,6 +1895,16 @@ app.post('/api/returns', requireAuth, requirePermission('returns'), (req: Authed
         );
       }
     }
+
+    const itemsSummary = itemsToInsert.map((it) => `${it.qty}x ${it.productName}`).join(', ');
+    recordAuditLog({
+      action: 'bill_returned',
+      entityType: 'return',
+      entityId: createdReturnId,
+      entityLabel: `${returnNumber} (Bill ${bill.billNumber})`,
+      details: `Refunded ${settings.currencySymbol || 'Rs.'} ${refundAmount.toLocaleString()} via ${refundMethod.replace('_', ' ')} (${restockItems ? 'restocked' : 'not restocked'}): ${itemsSummary}${reason ? ` · Reason: ${reason}` : ''}`,
+      actor: user,
+    });
 
     if (autoPrint) {
       const fullReturn = loadReturnRecord(createdReturnId)!;
@@ -2301,7 +2534,8 @@ app.get('/api/settings', requireAuth, (_req: Request, res: Response) => {
   res.json({ settings: getSettingsRow() });
 });
 
-app.put('/api/settings', requireAuth, requirePermission('printer'), (req: Request, res: Response) => {
+app.put('/api/settings', requireAuth, requirePermission('printer'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const current = getSettingsRow();
   const storeName = cleanStr(req.body?.storeName, 80) || current.storeName;
   const tagline = cleanStr(req.body?.tagline, 120);
@@ -2311,21 +2545,139 @@ app.put('/api/settings', requireAuth, requirePermission('printer'), (req: Reques
   const defaultPaperWidth: PaperWidth = req.body?.defaultPaperWidth === '58mm' ? '58mm' : '80mm';
   const receiptFooter = cleanStr(req.body?.receiptFooter, 220);
   const printerName = cleanStr(req.body?.printerName, 80) || 'Counter Thermal 80mm';
+  const barcodeScannerEnabled =
+    actor.role === 'admin' && typeof req.body?.barcodeScannerEnabled === 'boolean'
+      ? req.body.barcodeScannerEnabled
+      : current.barcodeScannerEnabled;
 
   db.prepare(
     `UPDATE settings
      SET store_name = ?, tagline = ?, address = ?, phone = ?,
-         currency_symbol = ?, default_paper_width = ?, receipt_footer = ?, printer_name = ?
+         currency_symbol = ?, default_paper_width = ?, receipt_footer = ?,
+         printer_name = ?, barcode_scanner_enabled = ?
      WHERE id = 1`
-  ).run(storeName, tagline, address, phone, currencySymbol, defaultPaperWidth, receiptFooter, printerName);
+  ).run(
+    storeName,
+    tagline,
+    address,
+    phone,
+    currencySymbol,
+    defaultPaperWidth,
+    receiptFooter,
+    printerName,
+    barcodeScannerEnabled ? 1 : 0
+  );
+
+  recordAuditLog({
+    action: 'settings_updated',
+    entityType: 'settings',
+    entityId: 1,
+    entityLabel: storeName,
+    details: `Updated store branding, contact info, or printer defaults (${defaultPaperWidth}, barcode scanner: ${barcodeScannerEnabled ? 'ON' : 'OFF'}).`,
+    actor,
+  });
 
   res.json({ settings: getSettingsRow() });
 });
 
-app.post('/api/settings/rotate-bridge-token', requireAuth, requirePermission('printer'), (_req: Request, res: Response) => {
+app.patch('/api/settings/barcode-scanner', requireAuth, requireOwnerAdmin, (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
+  if (typeof req.body?.enabled !== 'boolean') {
+    res.status(400).json({ error: 'Field "enabled" (boolean) is required.' });
+    return;
+  }
+  const enabled = req.body.enabled;
+  db.prepare('UPDATE settings SET barcode_scanner_enabled = ? WHERE id = 1').run(enabled ? 1 : 0);
+
+  recordAuditLog({
+    action: 'settings_updated',
+    entityType: 'settings',
+    entityId: 1,
+    entityLabel: 'Barcode Scanner',
+    details: `Owner switched Barcode Scanner ${enabled ? 'ON' : 'OFF'} for New Bill checkout.`,
+    actor,
+  });
+
+  res.json({ settings: getSettingsRow() });
+});
+
+app.post('/api/settings/rotate-bridge-token', requireAuth, requirePermission('printer'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
   const { rawToken, tokenHash } = generateBridgeToken();
   db.prepare('UPDATE settings SET bridge_token_hash = ? WHERE id = 1').run(tokenHash);
+  recordAuditLog({
+    action: 'settings_updated',
+    entityType: 'settings',
+    entityId: 1,
+    entityLabel: 'Print Bridge Token',
+    details: 'Generated a new Local Print Bridge authentication token.',
+    actor,
+  });
   res.json({ bridgeToken: rawToken, settings: getSettingsRow() });
+});
+
+// ============================================================================
+// ADMIN AUDIT LOG ROUTE
+// ============================================================================
+
+app.get('/api/audit-logs', requireAuth, requirePermission('audit-log'), (req: Request, res: Response) => {
+  const action = cleanStr(req.query.action, 40);
+  const username = cleanStr(req.query.username, 60).toLowerCase();
+  const search = cleanStr(req.query.search, 100);
+  const from = cleanStr(req.query.from, 20);
+  const to = cleanStr(req.query.to, 20);
+  const page = Math.max(1, Math.floor(cleanNum(req.query.page, 1)));
+  const pageSize = Math.min(100, Math.max(5, Math.floor(cleanNum(req.query.pageSize, 20))));
+  const offset = (page - 1) * pageSize;
+
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+
+  if (action && action !== 'all') {
+    if (action === 'staff') {
+      clauses.push("action IN ('staff_created', 'staff_updated', 'staff_deleted')");
+    } else {
+      clauses.push('action = ?');
+      params.push(action);
+    }
+  }
+  if (username && username !== 'all') {
+    clauses.push('LOWER(actor_username) = ?');
+    params.push(username);
+  }
+  if (search) {
+    const like = `%${search}%`;
+    clauses.push('(entity_label LIKE ? OR details LIKE ? OR actor_username LIKE ? OR actor_name LIKE ? OR action LIKE ?)');
+    params.push(like, like, like, like, like);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+    clauses.push('date(created_at) >= date(?)');
+    params.push(from);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    clauses.push('date(created_at) <= date(?)');
+    params.push(to);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = db
+    .prepare(`SELECT COUNT(*) as total FROM audit_logs ${where}`)
+    .get(...params) as { total: number };
+  const rows = db
+    .prepare(`SELECT * FROM audit_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, offset) as Record<string, unknown>[];
+
+  const actorRows = db
+    .prepare('SELECT DISTINCT actor_username, actor_name FROM audit_logs ORDER BY actor_username ASC')
+    .all() as Array<{ actor_username: string; actor_name: string }>;
+
+  res.json({
+    logs: rows.map(mapAuditLog),
+    total: Number(countRow?.total ?? 0),
+    page,
+    pageSize,
+    actors: actorRows.map((a) => ({ username: a.actor_username, displayName: a.actor_name })),
+  });
 });
 
 app.get('/api/bridge-script', requireAuth, requirePermission('printer'), (req: Request, res: Response) => {

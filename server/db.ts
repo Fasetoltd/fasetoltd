@@ -161,7 +161,22 @@ export function openDatabase(): Database.Database {
       default_paper_width TEXT NOT NULL CHECK (default_paper_width IN ('58mm', '80mm')),
       receipt_footer TEXT NOT NULL,
       printer_name TEXT NOT NULL,
-      bridge_token_hash TEXT
+      bridge_token_hash TEXT,
+      barcode_scanner_enabled INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      action TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL DEFAULT '',
+      entity_label TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '',
+      actor_id INTEGER,
+      actor_username TEXT NOT NULL,
+      actor_name TEXT NOT NULL,
+      actor_role TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE INDEX IF NOT EXISTS idx_products_rack ON products(rack);
@@ -171,6 +186,9 @@ export function openDatabase(): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_returns_bill_id ON returns(bill_id);
     CREATE INDEX IF NOT EXISTS idx_returns_created_at ON returns(created_at);
     CREATE INDEX IF NOT EXISTS idx_return_items_bill_item_id ON return_items(bill_item_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_username ON audit_logs(actor_username);
   `);
 
   ensureColumnExists(db, 'users', 'role_label', "TEXT NOT NULL DEFAULT ''");
@@ -178,6 +196,7 @@ export function openDatabase(): Database.Database {
   ensureColumnExists(db, 'bill_items', 'cost_price', 'REAL NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'return_items', 'cost_price', 'REAL NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'return_items', 'price_tier', "TEXT NOT NULL DEFAULT 'retail'");
+  ensureColumnExists(db, 'settings', 'barcode_scanner_enabled', 'INTEGER NOT NULL DEFAULT 0');
 
   seedInitialData(db);
   return db;
@@ -185,7 +204,7 @@ export function openDatabase(): Database.Database {
 
 function ensureColumnExists(
   db: Database.Database,
-  tableName: 'users' | 'bill_items' | 'return_items',
+  tableName: 'users' | 'bill_items' | 'return_items' | 'settings',
   columnName: string,
   columnDefinition: string
 ): void {

@@ -8,6 +8,7 @@ import {
   Package,
   Printer,
   RotateCcw,
+  ShieldCheck,
   ShoppingBag,
   UserCog,
   Users,
@@ -22,6 +23,7 @@ import { BillsView } from './components/BillsView.tsx';
 import { ReturnsView } from './components/ReturnsView.tsx';
 import { CustomersView } from './components/CustomersView.tsx';
 import { StaffView } from './components/StaffView.tsx';
+import { AuditLogView } from './components/AuditLogView.tsx';
 import { PrinterAndHostingView } from './components/PrinterAndHostingView.tsx';
 import { ThermalReceipt } from './components/ThermalReceipt.tsx';
 import { VELVORA_LOGO_PATH } from './types/pos.ts';
@@ -46,6 +48,7 @@ type NavTab =
   | 'history'
   | 'customers'
   | 'staff'
+  | 'audit-log'
   | 'printer';
 
 function hasPerm(user: AuthUser | null, perm: PagePermission): boolean {
@@ -63,6 +66,7 @@ const TAB_ORDER: NavTab[] = [
   'history',
   'customers',
   'staff',
+  'audit-log',
   'printer',
 ];
 
@@ -85,6 +89,7 @@ const DEFAULT_SETTINGS: StoreSettings = {
   receiptFooter: 'Thank you for shopping at VelVora. Exchange within 3 days with receipt.',
   printerName: 'Counter Thermal 80mm',
   hasBridgeToken: false,
+  barcodeScannerEnabled: false,
 };
 
 export default function App() {
@@ -312,6 +317,7 @@ export default function App() {
   const canManageBills = hasPerm(user, 'manage-bills');
   const canCustomers = hasPerm(user, 'customers');
   const canStaff = hasPerm(user, 'staff');
+  const canAuditLog = hasPerm(user, 'audit-log');
   const canPrinter = hasPerm(user, 'printer');
 
   const holdCount = bills.filter((b) => b.status === 'hold').length;
@@ -333,6 +339,7 @@ export default function App() {
     { id: 'history', label: 'Bill History', shortLabel: 'History', icon: History, allowed: canHistory },
     { id: 'customers', label: 'Customers & Credit', shortLabel: 'Clients', icon: Users, allowed: canCustomers },
     { id: 'staff', label: 'Staff Accounts', shortLabel: 'Staff', icon: UserCog, allowed: canStaff },
+    { id: 'audit-log', label: 'Audit Log', shortLabel: 'Audit', icon: ShieldCheck, allowed: canAuditLog },
     {
       id: 'printer',
       label: 'Printer & Cloudflare',
@@ -489,8 +496,10 @@ export default function App() {
               products={products}
               customers={customers}
               settings={settings}
+              isOwner={user.role === 'admin'}
               resumedHoldBill={resumedHoldBill}
               onClearResumedHold={() => setResumedHoldBill(null)}
+              onSettingsUpdated={setSettings}
               onCustomerCreated={(cust) => setCustomers((prev) => [...prev, cust])}
               onSaleCompleted={(bill, printJob) => {
                 void loadWorkspaceData();
@@ -594,9 +603,14 @@ export default function App() {
             />
           )}
 
+          {effectiveTab === 'audit-log' && canAuditLog && (
+            <AuditLogView onNotify={notify} />
+          )}
+
           {effectiveTab === 'printer' && canPrinter && (
             <PrinterAndHostingView
               settings={settings}
+              isOwner={user.role === 'admin'}
               printJobs={printJobs}
               counterAutoPrint={counterAutoPrint}
               onToggleCounterAutoPrint={() => {

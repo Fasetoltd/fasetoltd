@@ -8,6 +8,7 @@ import {
   Printer,
   RefreshCw,
   Save,
+  ScanBarcode,
 } from 'lucide-react';
 import { apiRequest, downloadBridgeScriptFile } from '../lib/api.ts';
 import { ThermalReceipt } from './ThermalReceipt.tsx';
@@ -15,6 +16,7 @@ import type { PaperWidth, PrintJob, StoreSettings } from '../types/pos.ts';
 
 interface PrinterAndHostingViewProps {
   settings: StoreSettings;
+  isOwner: boolean;
   printJobs: PrintJob[];
   counterAutoPrint: boolean;
   onToggleCounterAutoPrint: () => void;
@@ -26,6 +28,7 @@ interface PrinterAndHostingViewProps {
 
 export function PrinterAndHostingView({
   settings,
+  isOwner,
   printJobs,
   counterAutoPrint,
   onToggleCounterAutoPrint,
@@ -45,6 +48,7 @@ export function PrinterAndHostingView({
     printerName: settings.printerName,
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [togglingBarcode, setTogglingBarcode] = useState(false);
   const [revealedBridgeToken, setRevealedBridgeToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [previewWidth, setPreviewWidth] = useState<PaperWidth>(settings.defaultPaperWidth);
@@ -66,6 +70,27 @@ export function PrinterAndHostingView({
       onNotify(err instanceof Error ? err.message : 'Failed to save settings.', 'error');
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  async function handleToggleBarcodeScanner() {
+    if (!isOwner || togglingBarcode) return;
+    setTogglingBarcode(true);
+    try {
+      const nextEnabled = !settings.barcodeScannerEnabled;
+      const res = await apiRequest<{ settings: StoreSettings }>('/api/settings/barcode-scanner', {
+        method: 'PATCH',
+        body: { enabled: nextEnabled },
+      });
+      onSettingsUpdated(res.settings);
+      onNotify(
+        nextEnabled ? 'Barcode scanner enabled on New Bill.' : 'Barcode scanner disabled on New Bill.',
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update barcode scanner setting.', 'error');
+    } finally {
+      setTogglingBarcode(false);
     }
   }
 
@@ -424,7 +449,7 @@ cloudflared tunnel --url http://localhost:3000`;
         </div>
       </section>
 
-      {/* SECTION 3: Store Branding & Receipt Info */}
+      {/* SECTION 3: Store Branding, Hardware Controls & Receipt Info */}
       <section className="bg-white border border-[#E9DFD9] rounded-xl p-5">
         <div className="pb-4 border-b border-[#E9DFD9]">
           <h3 className="font-display text-2xl font-semibold text-[#2B1D1B]">
@@ -434,6 +459,49 @@ cloudflared tunnel --url http://localhost:3000`;
             Printed alongside your VelVora logo on every thermal bill and downloadable PDF sales report.
           </p>
         </div>
+
+        {isOwner && (
+          <div className="mt-4 p-4 rounded-xl bg-[#FAF7F4] border border-[#E9DFD9] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-[#F8EFF1] text-[#6B1E33] flex items-center justify-center shrink-0">
+                <ScanBarcode className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-sm font-semibold text-[#2B1D1B]">
+                  Barcode / SKU Scanner Input (New Bill)
+                </div>
+                <p className="text-xs text-[#6E5A56] mt-0.5">
+                  Owner control: when turned ON, the barcode scanner bar appears on New Bill and automatically adds matching SKU products to the cart on scan.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.barcodeScannerEnabled}
+              disabled={togglingBarcode}
+              onClick={() => void handleToggleBarcodeScanner()}
+              className={`h-10 px-3.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-60 ${
+                settings.barcodeScannerEnabled
+                  ? 'bg-[#6B1E33] border-[#6B1E33] text-white'
+                  : 'bg-white border-[#E9DFD9] text-[#2B1D1B] hover:bg-[#F8EFF1]'
+              }`}
+            >
+              <span
+                className={`w-8 h-4 rounded-full relative transition-colors inline-block ${
+                  settings.barcodeScannerEnabled ? 'bg-white/30' : 'bg-[#D6C7C0]'
+                }`}
+              >
+                <span
+                  className={`w-3 h-3 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    settings.barcodeScannerEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+              <span>{settings.barcodeScannerEnabled ? 'Barcode ON' : 'Barcode OFF'}</span>
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSaveSettings} className="pt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
           <label className="block">

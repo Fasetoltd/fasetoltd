@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, Edit2, Minus, Plus, Search, Trash2, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Edit2, Lock, Minus, Plus, Search, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { Product, StoreSettings } from '../types/pos.ts';
 
@@ -60,6 +60,9 @@ export function ProductsView({
   const [form, setForm] = useState<ProductFormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const categories = useMemo(() => {
     const s = new Set<string>(['All', ...DEFAULT_CATEGORIES]);
@@ -178,15 +181,40 @@ export function ProductsView({
     }
   }
 
-  async function handleConfirmDelete() {
+  function openDeleteModal(product: Product) {
+    setDeletingProduct(product);
+    setDeletePassword('');
+    setDeleteError(null);
+  }
+
+  function closeDeleteModal() {
+    setDeletingProduct(null);
+    setDeletePassword('');
+    setDeleteError(null);
+  }
+
+  async function handleConfirmDelete(e: React.FormEvent) {
+    e.preventDefault();
     if (!deletingProduct) return;
+    if (!deletePassword) {
+      setDeleteError('Please enter your account password to confirm deletion.');
+      return;
+    }
+    setDeleting(true);
+    setDeleteError(null);
     try {
-      await apiRequest(`/api/products/${deletingProduct.id}`, { method: 'DELETE' });
+      await apiRequest(`/api/products/${deletingProduct.id}`, {
+        method: 'DELETE',
+        body: { password: deletePassword },
+      });
       onNotify(`Deleted ${deletingProduct.name}.`, 'success');
-      setDeletingProduct(null);
+      closeDeleteModal();
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not delete product.', 'error');
+      const msg = err instanceof Error ? err.message : 'Could not delete product.';
+      setDeleteError(msg);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -351,7 +379,7 @@ export function ProductsView({
                             </button>
                             <button
                               type="button"
-                              onClick={() => setDeletingProduct(p)}
+                              onClick={() => openDeleteModal(p)}
                               aria-label={`Delete ${p.name}`}
                               className="w-9 h-9 rounded-lg hover:bg-[#FEF2F2] inline-flex items-center justify-center text-[#6E5A56] hover:text-[#B91C1C] cursor-pointer"
                             >
@@ -578,30 +606,70 @@ export function ProductsView({
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Delete Confirmation Modal with Password Verification */}
       {deletingProduct && (
         <div className="fixed inset-0 z-50 bg-[#2B1D1B]/45 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-white rounded-2xl border border-[#E9DFD9] p-6">
-            <h3 className="font-display text-2xl font-semibold text-[#2B1D1B]">Delete Product</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-2xl font-semibold text-[#2B1D1B]">Delete Product</h3>
+              <button
+                type="button"
+                onClick={closeDeleteModal}
+                aria-label="Close delete confirmation"
+                className="w-8 h-8 flex items-center justify-center text-[#6E5A56] hover:text-[#2B1D1B] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             <p className="text-sm text-[#6E5A56] mt-2">
               Remove <strong className="text-[#2B1D1B]">{deletingProduct.name}</strong> ({deletingProduct.sku}) from your active catalog? Existing bill history will remain intact.
             </p>
-            <div className="mt-5 flex gap-2.5">
-              <button
-                type="button"
-                onClick={() => setDeletingProduct(null)}
-                className="flex-1 h-10 rounded-lg border border-[#E9DFD9] text-xs font-semibold text-[#6E5A56] cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleConfirmDelete()}
-                className="flex-1 h-10 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold cursor-pointer"
-              >
-                Delete Product
-              </button>
-            </div>
+
+            <form onSubmit={handleConfirmDelete} className="mt-4 space-y-4">
+              <label className="block">
+                <span className="text-xs font-medium text-[#6E5A56] inline-flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#6B1E33]" />
+                  <span>Confirm with your account password</span>
+                </span>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  autoComplete="current-password"
+                  value={deletePassword}
+                  onChange={(e) => {
+                    setDeletePassword(e.target.value);
+                    if (deleteError) setDeleteError(null);
+                  }}
+                  placeholder="Enter your password"
+                  className="mt-1.5 w-full h-11 px-3 rounded-lg border border-[#E9DFD9] text-sm text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33]"
+                />
+              </label>
+
+              {deleteError && (
+                <div className="text-xs text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2">
+                  {deleteError}
+                </div>
+              )}
+
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={closeDeleteModal}
+                  className="flex-1 h-10 rounded-lg border border-[#E9DFD9] text-xs font-semibold text-[#6E5A56] disabled:opacity-60 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={deleting || !deletePassword}
+                  className="flex-1 h-10 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+                >
+                  {deleting ? 'Verifying...' : 'Confirm Delete'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

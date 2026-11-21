@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Minus,
   PauseCircle,
   Plus,
   Printer,
+  ScanBarcode,
   Search,
   Trash2,
   UserPlus,
@@ -28,8 +29,10 @@ interface NewBillViewProps {
   products: Product[];
   customers: Customer[];
   settings: StoreSettings;
+  isOwner: boolean;
   resumedHoldBill: Bill | null;
   onClearResumedHold: () => void;
+  onSettingsUpdated: (settings: StoreSettings) => void;
   onCustomerCreated: (customer: Customer) => void;
   onSaleCompleted: (bill: Bill, printJob: PrintJob | null) => void;
   onHoldSaved: () => void;
@@ -40,8 +43,10 @@ export function NewBillView({
   products,
   customers,
   settings,
+  isOwner,
   resumedHoldBill,
   onClearResumedHold,
+  onSettingsUpdated,
   onCustomerCreated,
   onSaleCompleted,
   onHoldSaved,
@@ -63,6 +68,25 @@ export function NewBillView({
   // Catalog Search & Filters
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
+
+  // Barcode Scanner State (visible only when Owner enables barcodeScannerEnabled)
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [scanTier, setScanTier] = useState<PriceTier>(
+    selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail'
+  );
+  const [scanFeedback, setScanFeedback] = useState<{ msg: string; tone: 'success' | 'error' } | null>(null);
+  const [togglingScanner, setTogglingScanner] = useState(false);
+  const barcodeInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setScanTier(selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail');
+  }, [selectedCustomer]);
+
+  useEffect(() => {
+    if (settings.barcodeScannerEnabled) {
+      barcodeInputRef.current?.focus();
+    }
+  }, [settings.barcodeScannerEnabled]);
 
   // Add-to-Bill Pricing Modal (matches ShopMaster Retail/Wholesale modal)
   const [pickingProduct, setPickingProduct] = useState<Product | null>(null);
@@ -189,6 +213,108 @@ export function NewBillView({
       ];
     });
     setPickingProduct(null);
+  }
+
+  function handleBarcodeScanSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const rawCode = barcodeInput.trim();
+    if (!rawCode) return;
+
+    const normalized = rawCode.toLowerCase();
+    const matched = products.find((p) => p.sku.trim().toLowerCase() === normalized);
+
+    if (!matched) {
+      const msg = `No product matched barcode / SKU "${rawCode}".`;
+      setScanFeedback({ msg, tone: 'error' });
+      onNotify(msg, 'error');
+      setBarcodeInput('');
+      barcodeInputRef.current?.focus();
+      return;
+    }
+
+    if (matched.stock <= 0) {
+      const msg = `${matched.name} (${matched.sku}) is out of stock.`;
+      setScanFeedback({ msg, tone: 'error' });
+      onNotify(msg, 'error');
+      setBarcodeInput('');
+      barcodeInputRef.current?.focus();
+      return;
+    }
+
+    const tier: PriceTier = scanTier;
+    const unitPrice = tier === 'wholesale' ? matched.wholesalePrice : matched.retailPrice;
+    const currentInCartQty = items
+      .filter((it) => it.productId === matched.id)
+      .reduce((sum, it) => sum + it.qty, 0);
+
+    if (currentInCartQty + 1 > matched.stock) {
+      const msg = `Cannot exceed available stock (${matched.stock}) for ${matched.name}.`;
+      setScanFeedback({ msg, tone: 'error' });
+      onNotify(msg, 'error');
+      setBarcodeInput('');
+      barcodeInputRef.current?.focus();
+      return;
+    }
+
+    setItems((prev) => {
+      const existingIdx = prev.findIndex(
+        (it) => it.productId === matched.id && it.priceTier === tier && it.unitPrice === unitPrice
+      );
+      if (existingIdx >= 0) {
+        const next = [...prev];
+        const nextQty = next[existingIdx].qty + 1;
+        next[existingIdx] = {
+          ...next[existingIdx],
+          qty: nextQty,
+          lineTotal: Number((nextQty * unitPrice).toFixed(2)),
+        };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          productId: matched.id,
+          productName: matched.name,
+          sku: matched.sku,
+          size: matched.size,
+          color: matched.color,
+          priceTier: tier,
+          unitPrice,
+          qty: 1,
+          packed: true,
+          lineTotal: Number(unitPrice.toFixed(2)),
+        },
+      ];
+    });
+
+    setScanFeedback({
+      msg: `Added 1× ${matched.name} (${matched.sku}) · ${cur} ${unitPrice.toLocaleString()}`,
+      tone: 'success',
+    });
+    setBarcodeInput('');
+    barcodeInputRef.current?.focus();
+  }
+
+  async function handleToggleBarcodeScanner() {
+    if (!isOwner || togglingScanner) return;
+    setTogglingScanner(true);
+    try {
+      const nextEnabled = !settings.barcodeScannerEnabled;
+      const res = await apiRequest<{ settings: StoreSettings }>('/api/settings/barcode-scanner', {
+        method: 'PATCH',
+        body: { enabled: nextEnabled },
+      });
+      onSettingsUpdated(res.settings);
+      setScanFeedback(null);
+      onNotify(
+        nextEnabled ? 'Barcode scanner enabled for New Bill.' : 'Barcode scanner switched off.',
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update barcode scanner setting.', 'error');
+    } finally {
+      setTogglingScanner(false);
+    }
   }
 
   function updateItemQty(idx: number, delta: number) {
@@ -344,6 +470,92 @@ export function NewBillView({
       {/* LEFT: Catalog Quick-Pick */}
       <div className="lg:col-span-7 bg-white border border-[#E9DFD9] rounded-xl overflow-hidden">
         <div className="p-4 border-b border-[#E9DFD9] space-y-3">
+          {/* Owner-Only Quick Toggle for Barcode Scanner */}
+          {isOwner && (
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#E9DFD9]">
+              <div className="inline-flex items-center gap-2 text-xs font-medium text-[#2B1D1B]">
+                <ScanBarcode className="w-4 h-4 text-[#6B1E33]" />
+                <span>Barcode Scanner Read</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.barcodeScannerEnabled}
+                disabled={togglingScanner}
+                onClick={() => void handleToggleBarcodeScanner()}
+                className={`inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+                  settings.barcodeScannerEnabled
+                    ? 'bg-[#F8EFF1] border-[#6B1E33] text-[#6B1E33]'
+                    : 'bg-[#FAF7F4] border-[#E9DFD9] text-[#6E5A56] hover:text-[#2B1D1B]'
+                }`}
+              >
+                <span
+                  className={`w-7 h-4 rounded-full relative transition-colors inline-block ${
+                    settings.barcodeScannerEnabled ? 'bg-[#6B1E33]' : 'bg-[#D6C7C0]'
+                  }`}
+                >
+                  <span
+                    className={`w-3 h-3 rounded-full bg-white absolute top-0.5 transition-transform ${
+                      settings.barcodeScannerEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+                <span>{settings.barcodeScannerEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Barcode / SKU Scanner Auto-Add Input (shown only when Owner toggles ON) */}
+          {settings.barcodeScannerEnabled && (
+            <div className="p-3 rounded-lg bg-[#F8EFF1]/70 border border-[#C98A97]/60 space-y-2">
+              <form onSubmit={handleBarcodeScanSubmit} className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <ScanBarcode className="w-4 h-4 text-[#6B1E33] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    ref={barcodeInputRef}
+                    type="text"
+                    value={barcodeInput}
+                    onChange={(e) => setBarcodeInput(e.target.value)}
+                    placeholder="Scan barcode or SKU & press Enter to auto-add..."
+                    autoComplete="off"
+                    className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#C98A97] bg-white font-mono text-xs sm:text-sm text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="inline-flex items-center p-0.5 bg-white border border-[#E9DFD9] rounded-lg h-10">
+                    {(['retail', 'wholesale'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setScanTier(t)}
+                        className={`px-2.5 h-8 rounded-md text-[11px] font-semibold capitalize cursor-pointer ${
+                          scanTier === t ? 'bg-[#6B1E33] text-white' : 'text-[#6E5A56] hover:text-[#2B1D1B]'
+                        }`}
+                      >
+                        {t === 'retail' ? 'RT' : 'WS'}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="submit"
+                    className="h-10 px-3.5 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    Scan Add
+                  </button>
+                </div>
+              </form>
+              {scanFeedback && (
+                <div
+                  className={`text-xs font-medium ${
+                    scanFeedback.tone === 'error' ? 'text-[#B91C1C]' : 'text-[#2E7D5B]'
+                  }`}
+                >
+                  {scanFeedback.msg}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-[#6E5A56] absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -351,7 +563,7 @@ export function NewBillView({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Scan or search product, SKU, size, or color..."
+                placeholder="Search product, SKU, size, or color..."
                 className="w-full h-11 pl-10 pr-3.5 rounded-lg border border-[#E9DFD9] bg-[#FAF7F4]/70 text-sm text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33] focus:bg-white transition-colors"
               />
             </div>

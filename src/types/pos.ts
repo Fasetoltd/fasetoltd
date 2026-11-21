@@ -16,7 +16,8 @@ export type PagePermission =
   | 'manage-bills'
   | 'customers'
   | 'printer'
-  | 'staff';
+  | 'staff'
+  | 'audit-log';
 
 export const ALL_PAGE_PERMISSIONS: readonly PagePermission[] = [
   'dashboard',
@@ -30,6 +31,7 @@ export const ALL_PAGE_PERMISSIONS: readonly PagePermission[] = [
   'customers',
   'printer',
   'staff',
+  'audit-log',
 ] as const;
 
 export const SALESPERSON_DEFAULT_PERMISSIONS: readonly PagePermission[] = [
@@ -128,6 +130,12 @@ export const PAGE_PERMISSION_CATALOG: readonly PagePermissionMeta[] = [
     description: 'Create staff logins, promote to Manager, and edit page access',
     group: 'management',
   },
+  {
+    key: 'audit-log',
+    label: 'Audit Log',
+    description: 'Inspect sensitive actions: product deletions, stock changes, returns & staff edits',
+    group: 'management',
+  },
 ] as const;
 
 export interface AuthUser {
@@ -158,6 +166,7 @@ export interface StoreSettings {
   receiptFooter: string;
   printerName: string;
   hasBridgeToken: boolean;
+  barcodeScannerEnabled: boolean;
 }
 
 export interface Product {
@@ -378,6 +387,32 @@ export interface AnalyticsReport {
   monthly: MonthlyPoint[];
   bills: Bill[];
   topProducts: TopProductStat[];
+}
+
+export type AuditLogAction =
+  | 'product_deleted'
+  | 'stock_adjusted'
+  | 'product_updated'
+  | 'bill_returned'
+  | 'bill_cancelled'
+  | 'credit_settled'
+  | 'staff_created'
+  | 'staff_updated'
+  | 'staff_deleted'
+  | 'settings_updated';
+
+export interface AuditLogEntry {
+  id: number;
+  action: AuditLogAction | string;
+  entityType: string;
+  entityId: string;
+  entityLabel: string;
+  details: string;
+  actorId: number | null;
+  actorUsername: string;
+  actorName: string;
+  actorRole: string;
+  createdAt: string;
 }
 
 export const VELVORA_LOGO_PATH = '/assets/aistudio/velvora-mark_82803823.svg';
