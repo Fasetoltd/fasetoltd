@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Velvora mark</title>
+  <path fill="#6b1e33" d="M32 57 C 23 46 9 31 11 9 C 22 13 30.5 29 32 57 Z"></path>
+  <path fill="#6b1e33" d="M32 57 C 41 46 55 31 53 9 C 42 13 33.5 29 32 57 Z"></path>
+  <path fill="#c98a97" d="M32 50 C 27 40 20 27 21 15 C 27 20 31 33 32 50 Z" opacity="0.55"></path>
+  <path fill="#c98a97" d="M32 50 C 37 40 44 27 43 15 C 37 20 33 33 32 50 Z" opacity="0.55"></path>
+  <circle fill="#c9a96e" cx="32" cy="11" r="3.5"></circle>
+</svg>
