@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Edit2, Lock, Minus, Plus, Search, Trash2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
+import {
+  adjustProductStockOfflineSafe,
+  saveProductOfflineSafe,
+} from '../lib/offlineSync.ts';
 import type { Product, StoreSettings } from '../types/pos.ts';
 
 interface ProductsViewProps {
@@ -146,22 +150,27 @@ export function ProductsView({
         lowStockThreshold: Math.floor(Number(form.lowStockThreshold) || 5),
       };
 
+      const res = await saveProductOfflineSafe(editingProduct ? editingProduct.id : null, payload);
       if (editingProduct) {
-        await apiRequest(`/api/products/${editingProduct.id}`, {
-          method: 'PUT',
-          body: payload,
-        });
-        onNotify(`Updated ${payload.name}.`, 'success');
+        onNotify(
+          res.offline
+            ? `Updated ${payload.name} offline (will sync when online).`
+            : `Updated ${payload.name}.`,
+          'success'
+        );
       } else {
-        await apiRequest('/api/products', {
-          method: 'POST',
-          body: payload,
-        });
-        onNotify(`Added ${payload.name}.`, 'success');
+        onNotify(
+          res.offline
+            ? `Added ${payload.name} offline (will sync when online).`
+            : `Added ${payload.name}.`,
+          'success'
+        );
       }
 
       setModalOpen(false);
-      await onRefresh();
+      if (!res.offline) {
+        await onRefresh();
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save product.', 'error');
     } finally {
@@ -171,11 +180,12 @@ export function ProductsView({
 
   async function handleStockDelta(product: Product, delta: number) {
     try {
-      await apiRequest(`/api/products/${product.id}/stock`, {
-        method: 'PATCH',
-        body: { delta },
-      });
-      await onRefresh();
+      const res = await adjustProductStockOfflineSafe(product.id, delta);
+      if (res.offline) {
+        onNotify(`Stock adjusted offline for ${product.name} (will sync when online).`, 'success');
+      } else {
+        await onRefresh();
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not update stock.', 'error');
     }

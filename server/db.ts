@@ -75,6 +75,7 @@ export function openDatabase(): Database.Database {
       paid_amount REAL NOT NULL DEFAULT 0,
       credit_amount REAL NOT NULL DEFAULT 0,
       notes TEXT NOT NULL DEFAULT '',
+      print_count INTEGER NOT NULL DEFAULT 0,
       created_by_id INTEGER NOT NULL,
       created_by_name TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -200,6 +201,7 @@ export function openDatabase(): Database.Database {
 
   ensureColumnExists(db, 'users', 'role_label', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'users', 'permissions_json', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'bills', 'print_count', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'bill_items', 'cost_price', 'REAL NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'return_items', 'cost_price', 'REAL NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'return_items', 'price_tier', "TEXT NOT NULL DEFAULT 'retail'");
@@ -226,7 +228,7 @@ export function getOrCreateServerSessionSecret(db: Database.Database): string {
 
 function ensureColumnExists(
   db: Database.Database,
-  tableName: 'users' | 'bill_items' | 'return_items' | 'settings',
+  tableName: 'users' | 'bills' | 'bill_items' | 'return_items' | 'settings',
   columnName: string,
   columnDefinition: string
 ): void {

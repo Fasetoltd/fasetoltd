@@ -37,34 +37,59 @@
   padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
 }
 
-/* Thermal receipt print isolation */
+/* Thermal receipt print isolation: single centered receipt, exact height, no blank page */
 @media print {
-  body * {
-    visibility: hidden !important;
+  @page {
+    margin: 0;
+    size: auto;
   }
 
-  #velvora-thermal-print-root,
-  #velvora-thermal-print-root * {
-    visibility: visible !important;
+  html,
+  body,
+  #root {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .velvora-app-shell {
+    display: none !important;
+  }
+
+  #velvora-print-stage {
+    display: flex !important;
+    justify-content: center !important;
+    align-items: flex-start !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
   }
 
   #velvora-thermal-print-root {
-    position: fixed !important;
-    top: 0 !important;
-    left: 0 !important;
-    margin: 0 !important;
-    padding: 4mm !important;
+    position: static !important;
+    margin: 0 auto !important;
+    padding: 3mm 3.5mm !important;
     background: #ffffff !important;
     color: #000000 !important;
     box-shadow: none !important;
     border: none !important;
+    box-sizing: border-box !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
   }
 
   #velvora-thermal-print-root[data-paper="58mm"] {
     width: 58mm !important;
+    max-width: 100% !important;
   }
 
   #velvora-thermal-print-root[data-paper="80mm"] {
     width: 80mm !important;
+    max-width: 100% !important;
   }
 }

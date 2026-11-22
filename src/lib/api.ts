@@ -19,6 +19,35 @@ export function buildApiUrl(path: string): string {
   return `${API_BASE}${path}`;
 }
 
+export class ApiHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+  }
+}
+
+export class OfflineNetworkError extends Error {
+  constructor(message = 'Internet disconnected. Working in offline local storage mode.') {
+    super(message);
+    this.name = 'OfflineNetworkError';
+  }
+}
+
+export function isNetworkOfflineError(err: unknown): boolean {
+  if (err instanceof OfflineNetworkError) return true;
+  if (err instanceof ApiHttpError) return false;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    return /failed to fetch|networkerror|load failed|network request failed|offline|internet disconnected/i.test(
+      err.message
+    );
+  }
+  return false;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -26,6 +55,10 @@ export async function apiRequest<T>(
     body?: unknown;
   } = {}
 ): Promise<T> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new OfflineNetworkError();
+  }
+
   const headers: Record<string, string> = {};
   if (memoryToken) {
     headers['Authorization'] = `Bearer ${memoryToken}`;
@@ -34,11 +67,19 @@ export async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(buildApiUrl(path), {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(buildApiUrl(path), {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (err) {
+    if (isNetworkOfflineError(err)) {
+      throw new OfflineNetworkError();
+    }
+    throw err;
+  }
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
@@ -56,9 +97,9 @@ export async function apiRequest<T>(
     ) {
       memoryToken = null;
       unauthorizedHandler?.();
-      throw new Error('Your session expired. Please sign in again.');
+      throw new ApiHttpError('Your session expired. Please sign in again.', 401);
     }
-    throw new Error(message);
+    throw new ApiHttpError(message, res.status);
   }
 
   return (await res.json()) as T;

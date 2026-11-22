@@ -229,6 +229,7 @@ export interface Bill {
   createdById: number;
   createdByName: string;
   createdAt: string;
+  printCount?: number;
   items: BillItem[];
 }
 
@@ -282,6 +283,7 @@ export interface ReturnLookupBill extends Omit<Bill, 'items'> {
 
 export interface ReceiptPayload {
   isReturnSlip?: boolean;
+  isDuplicate?: boolean;
   originalBillNumber?: string;
   returnReason?: string;
   storeName: string;

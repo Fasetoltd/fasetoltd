@@ -1,6 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { CreditCard, Plus, Search, X } from 'lucide-react';
-import { apiRequest } from '../lib/api.ts';
+import {
+  createCustomerOfflineSafe,
+  payCustomerCreditOfflineSafe,
+} from '../lib/offlineSync.ts';
 import type { Customer, PriceTier, StoreSettings } from '../types/pos.ts';
 
 interface CustomersViewProps {
@@ -53,16 +56,20 @@ export function CustomersView({
     e.preventDefault();
     setSaving(true);
     try {
-      await apiRequest('/api/customers', {
-        method: 'POST',
-        body: { name, phone, address, customerType },
-      });
+      const res = await createCustomerOfflineSafe({ name, phone, address, customerType });
       setAddOpen(false);
       setName('');
       setPhone('');
       setAddress('');
-      onNotify(`Added customer ${name}.`, 'success');
-      await onRefresh();
+      onNotify(
+        res.offline
+          ? `Added ${res.customer.name} offline (will sync when online).`
+          : `Added customer ${res.customer.name}.`,
+        'success'
+      );
+      if (!res.offline) {
+        await onRefresh();
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to add customer.', 'error');
     } finally {
@@ -77,13 +84,17 @@ export function CustomersView({
     if (amount <= 0) return;
     setSaving(true);
     try {
-      await apiRequest(`/api/customers/${payingCustomer.id}/pay-credit`, {
-        method: 'POST',
-        body: { amount },
-      });
-      onNotify(`Recorded ${cur} ${amount.toLocaleString()} credit recovery from ${payingCustomer.name}.`, 'success');
+      const res = await payCustomerCreditOfflineSafe(payingCustomer.id, amount);
+      onNotify(
+        res.offline
+          ? `Recorded ${cur} ${amount.toLocaleString()} credit payment offline (will sync when online).`
+          : `Recorded ${cur} ${amount.toLocaleString()} credit recovery from ${payingCustomer.name}.`,
+        'success'
+      );
       setPayingCustomer(null);
-      await onRefresh();
+      if (!res.offline) {
+        await onRefresh();
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to record payment.', 'error');
     } finally {

@@ -56,14 +56,22 @@ function formatEscPos(job) {
   if (p.tagline) pushText(p.tagline);
   if (p.address) pushText(p.address);
   if (p.phone) pushText('Contact: ' + p.phone);
+  if (p.isDuplicate) {
+    pushText(sep);
+    pushBytes(ESC, 0x45, 0x01);
+    pushText('*** DUPLICATE COPY ***');
+    pushBytes(ESC, 0x45, 0x00);
+  }
   pushText(sep);
 
   // Left align metadata
   pushBytes(ESC, 0x61, 0x00);
   if (p.isReturnSlip) {
+    pushBytes(ESC, 0x61, 0x01);
     pushBytes(ESC, 0x45, 0x01);
     pushText('*** RETURN CREDIT SLIP (7-DAY) ***');
     pushBytes(ESC, 0x45, 0x00);
+    pushBytes(ESC, 0x61, 0x00);
     pushText(padLine('Return: ' + p.billNumber, new Date(p.createdAt).toLocaleString(), cols));
     if (p.originalBillNumber) pushText('Original Bill: ' + p.originalBillNumber);
   } else {
@@ -111,9 +119,9 @@ function formatEscPos(job) {
   pushText(sep);
   pushBytes(ESC, 0x61, 0x01);
   if (p.receiptFooter) pushText(p.receiptFooter);
-  pushText('\\n\\n');
-  // Partial paper cut
-  pushBytes(GS, 0x56, 0x42, 0x00);
+  pushText('');
+  // Partial paper cut (minimal feed so no empty blank paper wastes out)
+  pushBytes(GS, 0x56, 0x42, 0x03);
 
   return Buffer.concat(chunks);
 }

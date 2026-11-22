@@ -18,9 +18,18 @@ import {
   apiRequest,
   buildApiUrl,
   getAuthToken,
+  isNetworkOfflineError,
   setAuthToken,
   setUnauthorizedHandler,
 } from './lib/api.ts';
+import {
+  hasPendingOfflineMutations,
+  loadWorkspaceCache,
+  recordBillPrintOfflineSafe,
+  saveWorkspaceCache,
+  subscribeWorkspaceCache,
+  syncOfflineQueue,
+} from './lib/offlineSync.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { NewBillView } from './components/NewBillView.tsx';
@@ -132,6 +141,8 @@ export default function App() {
     paperWidth: PaperWidth;
     billId: number | null;
   } | null>(null);
+  const [printingBusy, setPrintingBusy] = useState(false);
+  const printingRef = useRef(false);
   const [counterAutoPrint, setCounterAutoPrint] = useState(false);
   const counterAutoPrintRef = useRef(false);
   counterAutoPrintRef.current = counterAutoPrint;
@@ -176,74 +187,247 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  const loadWorkspaceData = useCallback(async () => {
-    try {
-      const [meRes, settingsRes, prodRes, custRes, billsRes, jobsRes] = await Promise.all([
-        apiRequest<{ user: AuthUser }>('/api/auth/me'),
-        apiRequest<{ settings: StoreSettings }>('/api/settings'),
-        apiRequest<{ products: Product[] }>('/api/products'),
-        apiRequest<{ customers: Customer[] }>('/api/customers'),
-        apiRequest<{ bills: Bill[] }>('/api/bills'),
-        apiRequest<{ jobs: PrintJob[] }>('/api/print-jobs'),
-      ]);
-      setUser(meRes.user);
-      setSettings(settingsRes.settings);
-      setProducts(prodRes.products);
-      setCustomers(custRes.customers);
-      setBills(billsRes.bills);
-      setPrintJobs(jobsRes.jobs);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to sync store data.', 'error');
-    }
-  }, [notify]);
-
-  const triggerBrowserPrint = useCallback((payload: ReceiptPayload, paperWidth: PaperWidth, billId: number | null) => {
-    setReceiptModal({ payload, paperWidth, billId });
-    window.setTimeout(() => {
-      window.print();
-    }, 180);
+  const hydrateFromLocalCache = useCallback(() => {
+    const cached = loadWorkspaceCache();
+    if (!cached) return false;
+    setSettings(cached.settings);
+    setProducts(cached.products);
+    setCustomers(cached.customers);
+    setBills(cached.bills);
+    setPrintJobs(cached.printJobs);
+    return true;
   }, []);
 
-  // Subscribe to SSE Print Queue when signed in
+  useEffect(() => {
+    return subscribeWorkspaceCache((snapshot) => {
+      setSettings(snapshot.settings);
+      setProducts(snapshot.products);
+      setCustomers(snapshot.customers);
+      setBills(snapshot.bills);
+      setPrintJobs(snapshot.printJobs);
+    });
+  }, []);
+
+  const loadWorkspaceData = useCallback(
+    async (forceNetwork = false) => {
+      if (!navigator.onLine || (!forceNetwork && hasPendingOfflineMutations())) {
+        hydrateFromLocalCache();
+        return;
+      }
+      try {
+        const [meRes, settingsRes, prodRes, custRes, billsRes, jobsRes] = await Promise.all([
+          apiRequest<{ user: AuthUser }>('/api/auth/me'),
+          apiRequest<{ settings: StoreSettings }>('/api/settings'),
+          apiRequest<{ products: Product[] }>('/api/products'),
+          apiRequest<{ customers: Customer[] }>('/api/customers'),
+          apiRequest<{ bills: Bill[] }>('/api/bills'),
+          apiRequest<{ jobs: PrintJob[] }>('/api/print-jobs'),
+        ]);
+        setUser(meRes.user);
+        setSettings(settingsRes.settings);
+        setProducts(prodRes.products);
+        setCustomers(custRes.customers);
+        setBills(billsRes.bills);
+        setPrintJobs(jobsRes.jobs);
+        saveWorkspaceCache({
+          settings: settingsRes.settings,
+          products: prodRes.products,
+          customers: custRes.customers,
+          bills: billsRes.bills,
+          printJobs: jobsRes.jobs,
+        });
+      } catch (err) {
+        if (isNetworkOfflineError(err)) {
+          hydrateFromLocalCache();
+          return;
+        }
+        notify(err instanceof Error ? err.message : 'Failed to sync store data.', 'error');
+      }
+    },
+    [hydrateFromLocalCache, notify]
+  );
+
+  const runOfflineSync = useCallback(
+    async (silentIfEmpty = false) => {
+      if (!navigator.onLine) {
+        if (!silentIfEmpty) {
+          notify('Internet is offline. Pending data is saved safely in local storage.', 'error');
+        }
+        return;
+      }
+      const res = await syncOfflineQueue();
+      if (res.syncedCount > 0) {
+        if (res.remainingCount === 0) {
+          await loadWorkspaceData(true);
+        }
+        notify(
+          `Synced ${res.syncedCount} offline record${res.syncedCount === 1 ? '' : 's'} to database.`,
+          'success'
+        );
+      } else if (!silentIfEmpty && res.remainingCount === 0 && res.failedMessages.length === 0) {
+        await loadWorkspaceData(true);
+        notify('All records are already synced with database.', 'success');
+      }
+      if (res.failedMessages.length > 0) {
+        notify(res.failedMessages[0], 'error');
+      }
+    },
+    [loadWorkspaceData, notify]
+  );
+
+  const runBrowserPrintAfterPaint = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        window.print();
+      });
+    });
+  }, []);
+
+  const triggerBrowserPrint = useCallback(
+    (payload: ReceiptPayload, paperWidth: PaperWidth, billId: number | null) => {
+      if (printingRef.current) return;
+      printingRef.current = true;
+      setPrintingBusy(true);
+      setReceiptModal({ payload, paperWidth, billId });
+
+      const finish = () => {
+        printingRef.current = false;
+        setPrintingBusy(false);
+        window.removeEventListener('afterprint', finish);
+      };
+      window.addEventListener('afterprint', finish, { once: true });
+
+      window.setTimeout(() => {
+        runBrowserPrintAfterPaint();
+        window.setTimeout(finish, 1200);
+      }, 120);
+    },
+    [runBrowserPrintAfterPaint]
+  );
+
+  const printedBillIdsRef = useRef<Set<number>>(new Set());
+
+  const handlePrintReceiptModal = useCallback(async () => {
+    if (!receiptModal || printingRef.current) return;
+    printingRef.current = true;
+    setPrintingBusy(true);
+
+    const billId = receiptModal.billId;
+    const isSalesBill = Boolean(billId) && !receiptModal.payload.isReturnSlip;
+    let resolvedDuplicate =
+      Boolean(receiptModal.payload.isDuplicate) ||
+      (isSalesBill && billId !== null && printedBillIdsRef.current.has(billId));
+
+    if (isSalesBill && billId) {
+      try {
+        const res = await recordBillPrintOfflineSafe(billId);
+        resolvedDuplicate = res.isDuplicate;
+        setBills((prev) =>
+          prev.map((b) => (b.id === billId ? { ...b, printCount: res.printCount } : b))
+        );
+      } catch {
+        // Offline or network hiccup: rely on local duplicate tracker so counter printing is never blocked
+      }
+      printedBillIdsRef.current.add(billId);
+      setReceiptModal((prev) =>
+        prev ? { ...prev, payload: { ...prev.payload, isDuplicate: resolvedDuplicate } } : null
+      );
+    }
+
+    let unlocked = false;
+    const unlock = () => {
+      if (unlocked) return;
+      unlocked = true;
+      printingRef.current = false;
+      setPrintingBusy(false);
+    };
+
+    const handleAfterPrint = () => {
+      unlock();
+      if (isSalesBill && billId) {
+        setReceiptModal((prev) =>
+          prev && prev.billId === billId
+            ? { ...prev, payload: { ...prev.payload, isDuplicate: true } }
+            : prev
+        );
+      }
+    };
+
+    window.addEventListener('afterprint', handleAfterPrint, { once: true });
+
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        window.print();
+        window.setTimeout(unlock, 1500);
+      });
+    });
+  }, [receiptModal]);
+
+  // Subscribe to SSE Print Queue & Offline-to-Online Auto-Sync when signed in
   const signedInUserId = user?.id ?? null;
   useEffect(() => {
     if (!signedInUserId) return;
-    void loadWorkspaceData();
+
+    hydrateFromLocalCache();
+
+    if (hasPendingOfflineMutations() && navigator.onLine) {
+      void runOfflineSync(true);
+    } else {
+      void loadWorkspaceData();
+    }
+
+    const handleOnline = () => {
+      if (hasPendingOfflineMutations()) {
+        void runOfflineSync(true);
+      } else {
+        void loadWorkspaceData();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+
+    const syncInterval = window.setInterval(() => {
+      if (navigator.onLine && hasPendingOfflineMutations()) {
+        void runOfflineSync(true);
+      }
+    }, 15000);
 
     const token = getAuthToken();
-    if (!token) return;
+    let es: EventSource | null = null;
+    if (token) {
+      es = new EventSource(buildApiUrl(`/api/print-jobs/stream?token=${encodeURIComponent(token)}`));
 
-    const es = new EventSource(buildApiUrl(`/api/print-jobs/stream?token=${encodeURIComponent(token)}`));
-
-    es.addEventListener('new_job', (ev) => {
-      try {
-        const job = JSON.parse((ev as MessageEvent).data) as PrintJob;
-        setPrintJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
-        if (counterAutoPrintRef.current) {
-          triggerBrowserPrint(job.payload, job.paperWidth, job.billId);
-          void apiRequest(`/api/print-jobs/${job.id}`, {
-            method: 'PATCH',
-            body: { status: 'printed' },
-          });
+      es.addEventListener('new_job', (ev) => {
+        try {
+          const job = JSON.parse((ev as MessageEvent).data) as PrintJob;
+          setPrintJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+          if (counterAutoPrintRef.current) {
+            triggerBrowserPrint(job.payload, job.paperWidth, job.billId);
+            void apiRequest(`/api/print-jobs/${job.id}`, {
+              method: 'PATCH',
+              body: { status: 'printed' },
+            });
+          }
+        } catch {
+          // ignore parse issue
         }
-      } catch {
-        // ignore parse issue
-      }
-    });
+      });
 
-    es.addEventListener('job_updated', (ev) => {
-      try {
-        const job = JSON.parse((ev as MessageEvent).data) as PrintJob;
-        setPrintJobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
-      } catch {
-        // ignore
-      }
-    });
+      es.addEventListener('job_updated', (ev) => {
+        try {
+          const job = JSON.parse((ev as MessageEvent).data) as PrintJob;
+          setPrintJobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
+        } catch {
+          // ignore
+        }
+      });
+    }
 
     return () => {
-      es.close();
+      window.removeEventListener('online', handleOnline);
+      window.clearInterval(syncInterval);
+      if (es) es.close();
     };
-  }, [signedInUserId, loadWorkspaceData, triggerBrowserPrint]);
+  }, [signedInUserId, hydrateFromLocalCache, loadWorkspaceData, runOfflineSync, triggerBrowserPrint]);
 
   function handleAuthenticated(loggedInUser: AuthUser) {
     setUser(loggedInUser);
@@ -260,6 +444,7 @@ export default function App() {
 
   function billToReceiptPayload(bill: Bill): ReceiptPayload {
     return {
+      isDuplicate: (bill.printCount ?? 0) > 0,
       storeName: settings.storeName,
       tagline: settings.tagline,
       address: settings.address,
@@ -380,7 +565,8 @@ export default function App() {
   const currentTabMeta = navItems.find((n) => n.id === effectiveTab) ?? navItems[0];
 
   return (
-    <div className="min-h-screen bg-[#FAF7F4] text-[#2B1D1B] flex">
+    <>
+    <div className="velvora-app-shell min-h-screen bg-[#FAF7F4] text-[#2B1D1B] flex">
       {/* DESKTOP SIDEBAR (256px) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-white border-r border-[#E9DFD9]">
         {/* Persistent VelVora Logo & Brand Wordmark */}
@@ -519,26 +705,38 @@ export default function App() {
               customers={customers}
               settings={settings}
               isOwner={user.role === 'admin'}
+              cashierId={user.id}
+              cashierName={user.displayName}
               resumedHoldBill={resumedHoldBill}
               onClearResumedHold={() => setResumedHoldBill(null)}
               onSettingsUpdated={setSettings}
-              onCustomerCreated={(cust) => setCustomers((prev) => [...prev, cust])}
-              onSaleCompleted={(bill, printJob) => {
-                void loadWorkspaceData();
+              onCustomerCreated={(cust) =>
+                setCustomers((prev) =>
+                  prev.some((c) => c.id === cust.id) ? prev : [...prev, cust]
+                )
+              }
+              onSaleCompleted={(bill, printJob, offline) => {
+                if (!offline) {
+                  void loadWorkspaceData();
+                }
                 setReceiptModal({
                   payload: printJob ? printJob.payload : billToReceiptPayload(bill),
                   paperWidth: printJob ? printJob.paperWidth : settings.defaultPaperWidth,
                   billId: bill.id,
                 });
                 notify(
-                  printJob
-                    ? `Bill ${bill.billNumber} completed & queued for thermal printing.`
-                    : `Bill ${bill.billNumber} completed.`,
+                  offline
+                    ? `Bill ${bill.billNumber} saved offline in local storage. Will sync automatically when online.`
+                    : printJob
+                      ? `Bill ${bill.billNumber} completed & queued for thermal printing.`
+                      : `Bill ${bill.billNumber} completed.`,
                   'success'
                 );
               }}
               onHoldSaved={() => {
-                void loadWorkspaceData();
+                if (navigator.onLine && !hasPendingOfflineMutations()) {
+                  void loadWorkspaceData();
+                }
               }}
               onNotify={notify}
             />
@@ -767,9 +965,16 @@ export default function App() {
             <div className="px-5 py-3.5 border-b border-[#E9DFD9] flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <img src={VELVORA_LOGO_PATH} alt="VelVora mark" className="w-6 h-6" />
-                <h3 className="font-display text-xl font-semibold text-[#2B1D1B]">
-                  Thermal Bill Receipt
-                </h3>
+                <div>
+                  <h3 className="font-display text-xl font-semibold text-[#2B1D1B] leading-tight">
+                    Thermal Bill Receipt
+                  </h3>
+                  {receiptModal.payload.isDuplicate && !receiptModal.payload.isReturnSlip && (
+                    <div className="text-[10.5px] font-mono font-semibold uppercase tracking-wider text-[#6B1E33]">
+                      Duplicate Copy
+                    </div>
+                  )}
+                </div>
               </div>
               <button
                 type="button"
@@ -784,7 +989,6 @@ export default function App() {
               <ThermalReceipt
                 payload={receiptModal.payload}
                 paperWidth={receiptModal.paperWidth}
-                printRoot
               />
             </div>
 
@@ -807,7 +1011,7 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-2">
-                {receiptModal.billId && (
+                {receiptModal.billId && receiptModal.billId > 0 && (
                   <button
                     type="button"
                     onClick={async () => {
@@ -831,11 +1035,12 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="h-10 px-4 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  disabled={printingBusy}
+                  onClick={() => void handlePrintReceiptModal()}
+                  className="h-10 px-4 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
                 >
                   <Printer className="w-4 h-4" />
-                  <span>Print Now</span>
+                  <span>{printingBusy ? 'Printing...' : 'Print Now'}</span>
                 </button>
               </div>
             </div>
@@ -857,8 +1062,20 @@ export default function App() {
         </div>
       )}
 
-      {/* OFFLINE CONNECTIVITY INDICATOR */}
-      <OfflineIndicator />
+      {/* OFFLINE CONNECTIVITY & SYNC INDICATOR */}
+      <OfflineIndicator onManualSync={() => void runOfflineSync(false)} />
     </div>
+
+    {/* DEDICATED PRINT-ONLY STAGE (SINGLE CENTERED RECEIPT, EXACT HEIGHT) */}
+    <div id="velvora-print-stage" className="hidden print:block">
+      {receiptModal && (
+        <ThermalReceipt
+          payload={receiptModal.payload}
+          paperWidth={receiptModal.paperWidth}
+          printRoot
+        />
+      )}
+    </div>
+    </>
   );
 }

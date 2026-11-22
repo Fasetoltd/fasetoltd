@@ -11,6 +11,10 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
+import {
+  deleteHoldBillOfflineSafe,
+  settleBillCreditOfflineSafe,
+} from '../lib/offlineSync.ts';
 import type { Bill, StoreSettings } from '../types/pos.ts';
 
 interface BillsViewProps {
@@ -77,9 +81,16 @@ export function BillsView({
   async function handleDeleteHold(bill: Bill) {
     setBusyId(bill.id);
     try {
-      await apiRequest(`/api/bills/${bill.id}`, { method: 'DELETE' });
-      onNotify(`Removed held bill ${bill.billNumber}.`, 'success');
-      await onRefresh();
+      const res = await deleteHoldBillOfflineSafe(bill.id);
+      onNotify(
+        res.offline
+          ? `Removed held bill ${bill.billNumber} offline (will sync when online).`
+          : `Removed held bill ${bill.billNumber}.`,
+        'success'
+      );
+      if (!res.offline) {
+        await onRefresh();
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not delete held bill.', 'error');
     } finally {
@@ -94,13 +105,17 @@ export function BillsView({
     if (amount <= 0) return;
     setBusyId(settlingBill.id);
     try {
-      await apiRequest(`/api/bills/${settlingBill.id}/settle`, {
-        method: 'POST',
-        body: { amount },
-      });
-      onNotify(`Recorded ${cur} ${amount.toLocaleString()} credit payment on ${settlingBill.billNumber}.`, 'success');
+      const res = await settleBillCreditOfflineSafe(settlingBill.id, amount);
+      onNotify(
+        res.offline
+          ? `Recorded ${cur} ${amount.toLocaleString()} credit payment offline (will sync when online).`
+          : `Recorded ${cur} ${amount.toLocaleString()} credit payment on ${settlingBill.billNumber}.`,
+        'success'
+      );
       setSettlingBill(null);
-      await onRefresh();
+      if (!res.offline) {
+        await onRefresh();
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to record payment.', 'error');
     } finally {
@@ -210,6 +225,12 @@ export function BillsView({
                             ? `Credit Due ${cur} ${bill.creditAmount.toLocaleString()}`
                             : 'Paid'}
                     </span>
+                    {bill.id < 0 && (
+                      <>
+                        <span aria-hidden="true" className="text-[#E9DFD9]">·</span>
+                        <span className="text-xs font-medium text-[#B45309]">Pending Sync</span>
+                      </>
+                    )}
                   </div>
 
                   <div className="mt-1 text-xs text-[#6E5A56] flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -276,15 +297,17 @@ export function BillsView({
                       >
                         Receipt
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void onQueuePrint(bill)}
-                        className="h-9 px-3 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                        <span>Print</span>
-                      </button>
-                      {canProcessReturns && bill.status === 'completed' && (
+                      {bill.id > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void onQueuePrint(bill)}
+                          className="h-9 px-3 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Print</span>
+                        </button>
+                      )}
+                      {canProcessReturns && bill.status === 'completed' && bill.id > 0 && (
                         <button
                           type="button"
                           onClick={() => onStartReturn(bill.billNumber)}
@@ -307,7 +330,7 @@ export function BillsView({
                           <span>Collect</span>
                         </button>
                       )}
-                      {canManageBills && bill.status === 'completed' && (
+                      {canManageBills && bill.status === 'completed' && bill.id > 0 && (
                         <button
                           type="button"
                           onClick={() => setCancellingBill(bill)}

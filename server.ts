@@ -295,12 +295,15 @@ function loadBillWithItems(billId: number): Bill | null {
     createdById: Number(row.created_by_id),
     createdByName: String(row.created_by_name),
     createdAt: String(row.created_at),
+    printCount: Number(row.print_count ?? 0),
     items: itemRows.map(mapBillItem),
   };
 }
 
-function buildReceiptPayload(bill: Bill, settings: StoreSettings): ReceiptPayload {
+function buildReceiptPayload(bill: Bill, settings: StoreSettings, isDuplicateOverride?: boolean): ReceiptPayload {
+  const isDuplicate = isDuplicateOverride !== undefined ? isDuplicateOverride : (bill.printCount ?? 0) > 0;
   return {
+    isDuplicate,
     storeName: settings.storeName,
     tagline: settings.tagline,
     address: settings.address,
@@ -348,6 +351,10 @@ function generateBillNumber(): string {
 
 function getEnvAdminPasscode(): string {
   return (process.env.ADMIN_PASSCODE || '').trim();
+}
+
+function getSetupPin(): string {
+  return (process.env.ECORZO_SETUP_PIN || '').trim() || '2222';
 }
 
 function hasAnyAdmin(): boolean {
@@ -476,9 +483,35 @@ app.get('/api/auth/status', (_req: Request, res: Response) => {
   });
 });
 
+app.post('/api/auth/verify-setup-pin', (req: Request, res: Response) => {
+  if (getEnvAdminPasscode().length > 0 || hasAnyAdmin()) {
+    res.status(409).json({ error: 'Admin account is already configured. Please sign in.' });
+    return;
+  }
+
+  const pin = cleanStr(req.body?.pin, 32);
+  if (!pin) {
+    res.status(400).json({ error: 'Please enter the activation PIN provided by Ecorzo LLC.' });
+    return;
+  }
+
+  if (!safeEqualString(pin, getSetupPin())) {
+    res.status(403).json({ error: 'Invalid activation PIN. Please contact Ecorzo LLC for the correct PIN.' });
+    return;
+  }
+
+  res.json({ verified: true });
+});
+
 app.post('/api/auth/setup', (req: Request, res: Response) => {
   if (getEnvAdminPasscode().length > 0 || hasAnyAdmin()) {
     res.status(409).json({ error: 'Admin account is already configured. Please sign in.' });
+    return;
+  }
+
+  const setupPin = cleanStr(req.body?.setupPin, 32);
+  if (!setupPin || !safeEqualString(setupPin, getSetupPin())) {
+    res.status(403).json({ error: 'Valid Ecorzo LLC activation PIN is required before creating the Owner POS account.' });
     return;
   }
 
@@ -1518,6 +1551,32 @@ app.post('/api/bills/:id/settle', requireAuth, requireAnyPermission(['history', 
   res.json({ bill: loadBillWithItems(id) });
 });
 
+app.post('/api/bills/:id/record-print', requireAuth, (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid bill ID.' });
+    return;
+  }
+
+  const result = db.transaction(() => {
+    const existing = db
+      .prepare('SELECT id, print_count FROM bills WHERE id = ?')
+      .get(id) as { id: number; print_count: number } | undefined;
+    if (!existing) return null;
+    const prevCount = Number(existing.print_count ?? 0);
+    const nextCount = prevCount + 1;
+    db.prepare('UPDATE bills SET print_count = ? WHERE id = ?').run(nextCount, id);
+    return { printCount: nextCount, isDuplicate: prevCount > 0 };
+  })();
+
+  if (!result) {
+    res.status(404).json({ error: 'Bill not found.' });
+    return;
+  }
+
+  res.json(result);
+});
+
 // ============================================================================
 // 7-DAY PRODUCT RETURNS ROUTES
 // ============================================================================
@@ -2435,15 +2494,33 @@ app.patch('/api/print-jobs/:id', requireAuth, (req: Request, res: Response) => {
     return;
   }
 
-  const printedAt = statusInput === 'printed' ? new Date().toISOString() : null;
-  const result = db
-    .prepare('UPDATE print_jobs SET status = ?, error_message = ?, printed_at = COALESCE(?, printed_at) WHERE id = ?')
-    .run(statusInput, errorMessage, printedAt, id);
-
-  if (result.changes === 0) {
+  const existing = db.prepare('SELECT id, bill_id, status, payload_json FROM print_jobs WHERE id = ?').get(id) as
+    | { id: number; bill_id: number | null; status: string; payload_json: string }
+    | undefined;
+  if (!existing) {
     res.status(404).json({ error: 'Print job not found.' });
     return;
   }
+
+  const printedAt = statusInput === 'printed' ? new Date().toISOString() : null;
+  db.transaction(() => {
+    db.prepare('UPDATE print_jobs SET status = ?, error_message = ?, printed_at = COALESCE(?, printed_at) WHERE id = ?').run(
+      statusInput,
+      errorMessage,
+      printedAt,
+      id
+    );
+    if (statusInput === 'printed' && existing.status !== 'printed' && existing.bill_id) {
+      try {
+        const parsed = JSON.parse(String(existing.payload_json || '{}')) as { isReturnSlip?: boolean };
+        if (!parsed.isReturnSlip) {
+          db.prepare('UPDATE bills SET print_count = print_count + 1 WHERE id = ?').run(existing.bill_id);
+        }
+      } catch {
+        db.prepare('UPDATE bills SET print_count = print_count + 1 WHERE id = ?').run(existing.bill_id);
+      }
+    }
+  })();
 
   const row = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id) as Record<string, unknown>;
   const job = mapPrintJob(row);
@@ -2512,13 +2589,34 @@ app.post('/api/print-jobs/bridge/:id/ack', requireBridgeToken, (req: Request, re
     return;
   }
 
+  const existing = db.prepare('SELECT id, bill_id, status, payload_json FROM print_jobs WHERE id = ?').get(id) as
+    | { id: number; bill_id: number | null; status: string; payload_json: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Job not found.' });
+    return;
+  }
+
   const printedAt = status === 'printed' ? new Date().toISOString() : null;
-  db.prepare('UPDATE print_jobs SET status = ?, error_message = ?, printed_at = COALESCE(?, printed_at) WHERE id = ?').run(
-    status,
-    errorMessage,
-    printedAt,
-    id
-  );
+  db.transaction(() => {
+    db.prepare('UPDATE print_jobs SET status = ?, error_message = ?, printed_at = COALESCE(?, printed_at) WHERE id = ?').run(
+      status,
+      errorMessage,
+      printedAt,
+      id
+    );
+    if (status === 'printed' && existing.status !== 'printed' && existing.bill_id) {
+      try {
+        const parsed = JSON.parse(String(existing.payload_json || '{}')) as { isReturnSlip?: boolean };
+        if (!parsed.isReturnSlip) {
+          db.prepare('UPDATE bills SET print_count = print_count + 1 WHERE id = ?').run(existing.bill_id);
+        }
+      } catch {
+        db.prepare('UPDATE bills SET print_count = print_count + 1 WHERE id = ?').run(existing.bill_id);
+      }
+    }
+  })();
+
   const row = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   if (row) {
     const job = mapPrintJob(row);

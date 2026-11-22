@@ -13,6 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
+import {
+  createCustomerOfflineSafe,
+  submitBillOfflineSafe,
+} from '../lib/offlineSync.ts';
 import type {
   Bill,
   BillItem,
@@ -30,11 +34,13 @@ interface NewBillViewProps {
   customers: Customer[];
   settings: StoreSettings;
   isOwner: boolean;
+  cashierId: number;
+  cashierName: string;
   resumedHoldBill: Bill | null;
   onClearResumedHold: () => void;
   onSettingsUpdated: (settings: StoreSettings) => void;
   onCustomerCreated: (customer: Customer) => void;
-  onSaleCompleted: (bill: Bill, printJob: PrintJob | null) => void;
+  onSaleCompleted: (bill: Bill, printJob: PrintJob | null, offline?: boolean) => void;
   onHoldSaved: () => void;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
@@ -44,6 +50,8 @@ export function NewBillView({
   customers,
   settings,
   isOwner,
+  cashierId,
+  cashierName,
   resumedHoldBill,
   onClearResumedHold,
   onSettingsUpdated,
@@ -378,9 +386,8 @@ export function NewBillView({
     }
     setSubmitting(true);
     try {
-      await apiRequest('/api/bills', {
-        method: 'POST',
-        body: {
+      const res = await submitBillOfflineSafe(
+        {
           status: 'hold',
           holdBillId,
           customerId: selectedCustomer?.id ?? null,
@@ -393,10 +400,16 @@ export function NewBillView({
           paidAmount: 0,
           autoPrint: false,
         },
-      });
+        { cashierId, cashierName }
+      );
       resetBill();
       onHoldSaved();
-      onNotify('Bill saved to Hold Bills.', 'success');
+      onNotify(
+        res.offline
+          ? 'Bill saved offline in local storage. It will sync when internet returns.'
+          : 'Bill saved to Hold Bills.',
+        'success'
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to hold bill.', 'error');
     } finally {
@@ -412,9 +425,8 @@ export function NewBillView({
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ bill: Bill; printJob: PrintJob | null }>('/api/bills', {
-        method: 'POST',
-        body: {
+      const res = await submitBillOfflineSafe(
+        {
           status: 'completed',
           holdBillId,
           customerId: selectedCustomer?.id ?? null,
@@ -428,10 +440,11 @@ export function NewBillView({
           autoPrint,
           paperWidth,
         },
-      });
+        { cashierId, cashierName }
+      );
       setPaymentModalOpen(false);
       resetBill();
-      onSaleCompleted(res.bill, res.printJob);
+      onSaleCompleted(res.bill, res.printJob, res.offline);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not complete bill.', 'error');
     } finally {
@@ -443,14 +456,11 @@ export function NewBillView({
     e.preventDefault();
     if (!newCustName.trim()) return;
     try {
-      const res = await apiRequest<{ customer: Customer }>('/api/customers', {
-        method: 'POST',
-        body: {
-          name: newCustName.trim(),
-          phone: newCustPhone.trim(),
-          address: newCustAddress.trim(),
-          customerType: newCustType,
-        },
+      const res = await createCustomerOfflineSafe({
+        name: newCustName.trim(),
+        phone: newCustPhone.trim(),
+        address: newCustAddress.trim(),
+        customerType: newCustType,
       });
       onCustomerCreated(res.customer);
       setSelectedCustomer(res.customer);
@@ -459,7 +469,12 @@ export function NewBillView({
       setNewCustName('');
       setNewCustPhone('');
       setNewCustAddress('');
-      onNotify(`Customer ${res.customer.name} selected.`, 'success');
+      onNotify(
+        res.offline
+          ? `Customer ${res.customer.name} saved offline (will sync when online).`
+          : `Customer ${res.customer.name} selected.`,
+        'success'
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to create customer.', 'error');
     }

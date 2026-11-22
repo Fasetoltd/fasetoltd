@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS bills (
   paid_amount REAL NOT NULL DEFAULT 0,
   credit_amount REAL NOT NULL DEFAULT 0,
   notes TEXT NOT NULL DEFAULT '',
+  print_count INTEGER NOT NULL DEFAULT 0,
   created_by_id INTEGER NOT NULL,
   created_by_name TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),

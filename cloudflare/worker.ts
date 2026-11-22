@@ -74,6 +74,7 @@ export interface Env {
   ASSETS?: AssetsFetcher;
   SESSION_SECRET?: string;
   ADMIN_PASSCODE?: string;
+  ECORZO_SETUP_PIN?: string;
   ALLOWED_ORIGINS?: string;
   APP_URL?: string;
 }
@@ -366,12 +367,15 @@ async function loadBillWithItems(db: D1Database, billId: number): Promise<Bill |
     createdById: Number(row.created_by_id),
     createdByName: String(row.created_by_name),
     createdAt: String(row.created_at),
+    printCount: Number(row.print_count ?? 0),
     items: itemsRes.results.map(mapBillItem),
   };
 }
 
-function buildReceiptPayload(bill: Bill, settings: StoreSettings): ReceiptPayload {
+function buildReceiptPayload(bill: Bill, settings: StoreSettings, isDuplicateOverride?: boolean): ReceiptPayload {
+  const isDuplicate = isDuplicateOverride !== undefined ? isDuplicateOverride : (bill.printCount ?? 0) > 0;
   return {
+    isDuplicate,
     storeName: settings.storeName,
     tagline: settings.tagline,
     address: settings.address,
@@ -597,8 +601,24 @@ async function resolveSessionSecret(env: Env): Promise<string> {
   return cachedDbSessionSecret;
 }
 
+let billPrintCountReady = false;
+
+async function ensureBillPrintCountColumn(db: D1Database): Promise<void> {
+  if (billPrintCountReady) return;
+  const info = await db.prepare('PRAGMA table_info(bills)').all<{ name: string }>();
+  const hasCol = info.results.some((c) => c.name === 'print_count');
+  if (!hasCol) {
+    await db.prepare('ALTER TABLE bills ADD COLUMN print_count INTEGER NOT NULL DEFAULT 0').run();
+  }
+  billPrintCountReady = true;
+}
+
 function getEnvAdminPasscode(env: Env): string {
   return (env.ADMIN_PASSCODE || '').trim();
+}
+
+function getSetupPin(env: Env): string {
+  return (env.ECORZO_SETUP_PIN || '').trim() || '2222';
 }
 
 async function hasAnyAdmin(db: D1Database): Promise<boolean> {
@@ -683,11 +703,36 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     });
   }
 
+  if (method === 'POST' && path === '/api/auth/verify-setup-pin') {
+    if (getEnvAdminPasscode(env).length > 0 || (await hasAnyAdmin(db))) {
+      return respond({ error: 'Admin account is already configured. Please sign in.' }, 409);
+    }
+    const body = await readBody(request);
+    const pin = cleanStr(body.pin, 32);
+    if (!pin) {
+      return respond({ error: 'Please enter the activation PIN provided by Ecorzo LLC.' }, 400);
+    }
+    if (!safeEqualString(pin, getSetupPin(env))) {
+      return respond(
+        { error: 'Invalid activation PIN. Please contact Ecorzo LLC for the correct PIN.' },
+        403
+      );
+    }
+    return respond({ verified: true });
+  }
+
   if (method === 'POST' && path === '/api/auth/setup') {
     if (getEnvAdminPasscode(env).length > 0 || (await hasAnyAdmin(db))) {
       return respond({ error: 'Admin account is already configured. Please sign in.' }, 409);
     }
     const body = await readBody(request);
+    const setupPin = cleanStr(body.setupPin, 32);
+    if (!setupPin || !safeEqualString(setupPin, getSetupPin(env))) {
+      return respond(
+        { error: 'Valid Ecorzo LLC activation PIN is required before creating the Owner POS account.' },
+        403
+      );
+    }
     const username = cleanStr(body.username, 40).toLowerCase();
     const displayName = cleanStr(body.displayName, 80) || 'VelVora Owner';
     const password = String(body.password ?? '');
@@ -808,6 +853,12 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
       return respond({ error: 'Invalid or missing X-Bridge-Token' }, 401);
     }
     const id = Number(bridgeAckMatch[1]);
+    const existing = await db
+      .prepare('SELECT id, bill_id, status, payload_json FROM print_jobs WHERE id = ?')
+      .bind(id)
+      .first<{ id: number; bill_id: number | null; status: string; payload_json: string }>();
+    if (!existing) return respond({ error: 'Job not found.' }, 404);
+
     const body = await readBody(request);
     const status = body.status === 'failed' ? 'failed' : 'printed';
     const errorMessage = body.errorMessage ? cleanStr(body.errorMessage, 240) : null;
@@ -817,6 +868,21 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
       .prepare('UPDATE print_jobs SET status = ?, error_message = ?, printed_at = COALESCE(?, printed_at) WHERE id = ?')
       .bind(status, errorMessage, printedAt, id)
       .run();
+
+    if (status === 'printed' && existing.status !== 'printed' && existing.bill_id) {
+      let isReturnSlip = false;
+      try {
+        const parsed = JSON.parse(String(existing.payload_json || '{}')) as { isReturnSlip?: boolean };
+        isReturnSlip = Boolean(parsed.isReturnSlip);
+      } catch {
+        // default false
+      }
+      if (!isReturnSlip) {
+        await ensureBillPrintCountColumn(db);
+        await db.prepare('UPDATE bills SET print_count = print_count + 1 WHERE id = ?').bind(existing.bill_id).run();
+      }
+    }
+
     const row = await db.prepare('SELECT * FROM print_jobs WHERE id = ?').bind(id).first();
     if (!row) return respond({ error: 'Job not found.' }, 404);
     return respond({ job: mapPrintJob(row) });
@@ -1739,6 +1805,21 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     return respond({ bill: await loadBillWithItems(db, id) });
   }
 
+  const billRecordPrintMatch = path.match(/^\/api\/bills\/(\d+)\/record-print$/);
+  if (billRecordPrintMatch && method === 'POST') {
+    const id = Number(billRecordPrintMatch[1]);
+    await ensureBillPrintCountColumn(db);
+    const existing = await db
+      .prepare('SELECT id, print_count FROM bills WHERE id = ?')
+      .bind(id)
+      .first<{ id: number; print_count: number }>();
+    if (!existing) return respond({ error: 'Bill not found.' }, 404);
+    const prevCount = Number(existing.print_count ?? 0);
+    const nextCount = prevCount + 1;
+    await db.prepare('UPDATE bills SET print_count = ? WHERE id = ?').bind(nextCount, id).run();
+    return respond({ printCount: nextCount, isDuplicate: prevCount > 0 });
+  }
+
   const billIdMatch = path.match(/^\/api\/bills\/(\d+)$/);
   if (billIdMatch && method === 'GET') {
     const id = Number(billIdMatch[1]);
@@ -2530,12 +2611,32 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     if (!['pending', 'printing', 'printed', 'failed'].includes(statusInput)) {
       return respond({ error: 'Invalid print job update.' }, 400);
     }
+    const existing = await db
+      .prepare('SELECT id, bill_id, status, payload_json FROM print_jobs WHERE id = ?')
+      .bind(id)
+      .first<{ id: number; bill_id: number | null; status: string; payload_json: string }>();
+    if (!existing) return respond({ error: 'Print job not found.' }, 404);
+
     const printedAt = statusInput === 'printed' ? new Date().toISOString() : null;
-    const result = await db
+    await db
       .prepare('UPDATE print_jobs SET status = ?, error_message = ?, printed_at = COALESCE(?, printed_at) WHERE id = ?')
       .bind(statusInput, errorMessage, printedAt, id)
       .run();
-    if ((result.meta.changes ?? 0) === 0) return respond({ error: 'Print job not found.' }, 404);
+
+    if (statusInput === 'printed' && existing.status !== 'printed' && existing.bill_id) {
+      let isReturnSlip = false;
+      try {
+        const parsed = JSON.parse(String(existing.payload_json || '{}')) as { isReturnSlip?: boolean };
+        isReturnSlip = Boolean(parsed.isReturnSlip);
+      } catch {
+        // default false
+      }
+      if (!isReturnSlip) {
+        await ensureBillPrintCountColumn(db);
+        await db.prepare('UPDATE bills SET print_count = print_count + 1 WHERE id = ?').bind(existing.bill_id).run();
+      }
+    }
+
     const row = await db.prepare('SELECT * FROM print_jobs WHERE id = ?').bind(id).first();
     return respond({ job: row ? mapPrintJob(row) : null });
   }
