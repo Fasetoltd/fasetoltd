@@ -26,6 +26,8 @@ import { StaffView } from './components/StaffView.tsx';
 import { AuditLogView } from './components/AuditLogView.tsx';
 import { PrinterAndHostingView } from './components/PrinterAndHostingView.tsx';
 import { ThermalReceipt } from './components/ThermalReceipt.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { VELVORA_LOGO_PATH } from './types/pos.ts';
 import type {
   AuthUser,
@@ -298,12 +300,15 @@ export default function App() {
 
   if (!user) {
     return (
-      <AuthScreen
-        needsSetup={needsSetup}
-        envPasscodeActive={envPasscodeActive}
-        storeInfo={storePublicInfo}
-        onAuthenticated={handleAuthenticated}
-      />
+      <>
+        <AuthScreen
+          needsSetup={needsSetup}
+          envPasscodeActive={envPasscodeActive}
+          storeInfo={storePublicInfo}
+          onAuthenticated={handleAuthenticated}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -422,6 +427,7 @@ export default function App() {
               <div className="font-mono text-[#2B1D1B] mt-0.5">{settings.phone}</div>
             </div>
           </div>
+          <PWAInstallButton variant="sidebar" />
           <button
             type="button"
             onClick={handleLogout}
@@ -450,7 +456,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton variant="header" />
             {canNewSale && effectiveTab !== 'new-sale' && (
               <button
                 type="button"
@@ -724,6 +731,7 @@ export default function App() {
                 <div>{settings.address}</div>
                 <div className="font-mono text-[#2B1D1B] mt-0.5">{settings.phone}</div>
               </div>
+              <PWAInstallButton variant="sidebar" />
               <button
                 type="button"
                 onClick={handleLogout}
@@ -833,6 +841,9 @@ export default function App() {
           {toast.msg}
         </div>
       )}
+
+      {/* OFFLINE CONNECTIVITY INDICATOR */}
+      <OfflineIndicator />
     </div>
   );
 }

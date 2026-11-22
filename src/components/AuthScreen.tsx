@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Eye, EyeOff, Lock, ShieldCheck, User } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api.ts';
 import { VELVORA_LOGO_PATH } from '../types/pos.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 import type { AuthUser } from '../types/pos.ts';
 
 interface AuthScreenProps {
@@ -189,6 +190,10 @@ export function AuthScreen({
                   : 'Sign In to VelVora POS'}
             </button>
           </form>
+
+          <div className="mt-3 empty:hidden">
+            <PWAInstallButton variant="card" />
+          </div>
         </div>
       </div>
 
