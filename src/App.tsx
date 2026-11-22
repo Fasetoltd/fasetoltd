@@ -14,7 +14,13 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { apiRequest, buildApiUrl, getAuthToken, setAuthToken } from './lib/api.ts';
+import {
+  apiRequest,
+  buildApiUrl,
+  getAuthToken,
+  setAuthToken,
+  setUnauthorizedHandler,
+} from './lib/api.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { NewBillView } from './components/NewBillView.tsx';
@@ -159,6 +165,15 @@ export default function App() {
       }
     }
     void boot();
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      setResumedHoldBill(null);
+      setMobileMenuOpen(false);
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   const loadWorkspaceData = useCallback(async () => {

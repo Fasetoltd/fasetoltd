@@ -1,5 +1,6 @@
 import {
   generateBridgeToken,
+  generateRandomHex,
   hashBridgeToken,
   hashPassword,
   safeEqualString,
@@ -557,6 +558,45 @@ function buildReturnSlipPayload(ret: ReturnRecord, settings: StoreSettings): Rec
 }
 
 // ---- Auth Helpers ----
+let cachedDbSessionSecret: string | null = null;
+let serverKeysTableReady = false;
+
+async function resolveSessionSecret(env: Env): Promise<string> {
+  if (env.SESSION_SECRET && env.SESSION_SECRET.trim().length >= 16) {
+    return env.SESSION_SECRET.trim();
+  }
+  if (cachedDbSessionSecret) {
+    return cachedDbSessionSecret;
+  }
+  if (!serverKeysTableReady) {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS server_keys (
+        key_name TEXT PRIMARY KEY,
+        key_value TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`
+    ).run();
+    serverKeysTableReady = true;
+  }
+  const existing = await env.DB
+    .prepare("SELECT key_value FROM server_keys WHERE key_name = 'session_secret'")
+    .first<{ key_value: string }>();
+  if (existing?.key_value && existing.key_value.length >= 32) {
+    cachedDbSessionSecret = existing.key_value;
+    return cachedDbSessionSecret;
+  }
+  const candidate = generateRandomHex(32);
+  await env.DB
+    .prepare("INSERT OR IGNORE INTO server_keys (key_name, key_value) VALUES ('session_secret', ?)")
+    .bind(candidate)
+    .run();
+  const persisted = await env.DB
+    .prepare("SELECT key_value FROM server_keys WHERE key_name = 'session_secret'")
+    .first<{ key_value: string }>();
+  cachedDbSessionSecret = persisted?.key_value || candidate;
+  return cachedDbSessionSecret;
+}
+
 function getEnvAdminPasscode(env: Env): string {
   return (env.ADMIN_PASSCODE || '').trim();
 }
@@ -578,7 +618,8 @@ function extractBearerToken(request: Request): string | null {
 
 async function resolveUserFromToken(token: string | null, env: Env): Promise<AuthUser | null> {
   if (!token) return null;
-  const payload = await verifySessionToken(token, env.SESSION_SECRET);
+  const secret = await resolveSessionSecret(env);
+  const payload = await verifySessionToken(token, secret);
   if (!payload) return null;
   const row = await env.DB
     .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
@@ -677,7 +718,7 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
       const user = mapUser(row);
       const token = await signSessionToken(
         { uid: user.id, username: user.username, role: user.role },
-        env.SESSION_SECRET
+        await resolveSessionSecret(env)
       );
       return respond({ token, user }, 201);
     } catch {
@@ -719,7 +760,7 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
       const user = mapUser(adminRow);
       const token = await signSessionToken(
         { uid: user.id, username: user.username, role: user.role },
-        env.SESSION_SECRET
+        await resolveSessionSecret(env)
       );
       return respond({ token, user });
     }
@@ -735,7 +776,7 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     const user = mapUser(row);
     const token = await signSessionToken(
       { uid: user.id, username: user.username, role: user.role },
-      env.SESSION_SECRET
+      await resolveSessionSecret(env)
     );
     return respond({ token, user });
   }

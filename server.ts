@@ -4,8 +4,9 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { openDatabase } from './server/db.ts';
+import { getOrCreateServerSessionSecret, openDatabase } from './server/db.ts';
 import {
+  configureFallbackSessionSecret,
   generateBridgeToken,
   hashBridgeToken,
   hashPassword,
@@ -48,6 +49,7 @@ import type {
 } from './src/types/pos.ts';
 
 const db = openDatabase();
+configureFallbackSessionSecret(getOrCreateServerSessionSecret(db));
 const app = express();
 const PORT = Number(process.env.PORT || '3000');
 

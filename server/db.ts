@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -179,6 +180,12 @@ export function openDatabase(): Database.Database {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS server_keys (
+      key_name TEXT PRIMARY KEY,
+      key_value TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_products_rack ON products(rack);
     CREATE INDEX IF NOT EXISTS idx_bills_created_at ON bills(created_at);
     CREATE INDEX IF NOT EXISTS idx_bills_status ON bills(status);
@@ -200,6 +207,21 @@ export function openDatabase(): Database.Database {
 
   seedInitialData(db);
   return db;
+}
+
+export function getOrCreateServerSessionSecret(db: Database.Database): string {
+  const existing = db
+    .prepare("SELECT key_value FROM server_keys WHERE key_name = 'session_secret'")
+    .get() as { key_value: string } | undefined;
+  if (existing?.key_value && existing.key_value.length >= 32) {
+    return existing.key_value;
+  }
+  const candidate = crypto.randomBytes(32).toString('hex');
+  db.prepare("INSERT OR IGNORE INTO server_keys (key_name, key_value) VALUES ('session_secret', ?)").run(candidate);
+  const persisted = db
+    .prepare("SELECT key_value FROM server_keys WHERE key_name = 'session_secret'")
+    .get() as { key_value: string } | undefined;
+  return persisted?.key_value || candidate;
 }
 
 function ensureColumnExists(

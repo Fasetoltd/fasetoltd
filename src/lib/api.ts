@@ -1,6 +1,7 @@
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 
 let memoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
@@ -8,6 +9,10 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return memoryToken;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export function buildApiUrl(path: string): string {
@@ -42,6 +47,16 @@ export async function apiRequest<T>(
       if (errData?.error) message = errData.error;
     } catch {
       // ignore json parse error
+    }
+    if (
+      res.status === 401 &&
+      memoryToken &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/setup')
+    ) {
+      memoryToken = null;
+      unauthorizedHandler?.();
+      throw new Error('Your session expired. Please sign in again.');
     }
     throw new Error(message);
   }
