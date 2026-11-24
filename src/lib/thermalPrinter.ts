@@ -1,18 +1,14 @@
 import { VELVORA_LOGO_PATH } from '../types/pos.ts';
 import type { PaperWidth, ReceiptPayload } from '../types/pos.ts';
 
-export type DevicePrintMode = 'rawbt' | 'bluetooth' | 'share-image' | 'browser';
-export type RawBtTransport = 'intent' | 'scheme' | 'websocket';
-
 export interface DevicePrinterConfig {
-  mode: DevicePrintMode;
-  rawBtTransport: RawBtTransport;
-  rawBtWsUrl: string;
   paperWidthOverride: PaperWidth | 'store-default';
   autoCut: boolean;
   feedLines: number;
   bleChunkSize: number;
+  lastBluetoothId: string | null;
   lastBluetoothName: string | null;
+  lastConnectedAt: string | null;
 }
 
 export interface PlatformCapabilities {
@@ -21,38 +17,58 @@ export interface PlatformCapabilities {
   isMobile: boolean;
   isStandalonePWA: boolean;
   hasWebBluetooth: boolean;
-  hasFileShare: boolean;
+  hasGetDevices: boolean;
 }
+
+export type BluetoothConnectionStatus =
+  | 'not-paired'
+  | 'saved-standby'
+  | 'connecting'
+  | 'reconnecting'
+  | 'connected'
+  | 'disconnected';
 
 export interface BluetoothPrinterState {
   supported: boolean;
+  getDevicesSupported: boolean;
+  watchAdvertisementsSupported: boolean;
+  status: BluetoothConnectionStatus;
   connected: boolean;
   connecting: boolean;
+  savedDeviceId: string | null;
+  savedDeviceName: string | null;
   deviceName: string | null;
   deviceId: string | null;
+  // Raw signal & connection diagnostics
+  rssi: number | null;
+  txPower: number | null;
+  rssiUpdatedAt: string | null;
+  rssiHistory: number[];
+  watchingAdvertisements: boolean;
+  gattLatencyMs: number | null;
+  serviceUuid: string | null;
+  characteristicUuid: string | null;
+  writeMode: 'writeWithoutResponse' | 'writeWithResponse' | 'writeValue' | null;
+  bleChunkSize: number;
+  lastConnectedAt: string | null;
+  lastPingAt: string | null;
+  reconnectAttempts: number;
   lastError: string | null;
-}
-
-export interface PrintDispatchResult {
-  method: DevicePrintMode;
-  message: string;
-  usedBrowserPrint?: boolean;
 }
 
 const DEVICE_PRINTER_STORAGE_KEY = 'velvora_device_printer_v1';
 
 const DEFAULT_CONFIG: DevicePrinterConfig = {
-  mode: 'browser',
-  rawBtTransport: 'intent',
-  rawBtWsUrl: 'ws://localhost:40213/',
   paperWidthOverride: 'store-default',
   autoCut: true,
   feedLines: 3,
   bleChunkSize: 100,
+  lastBluetoothId: null,
   lastBluetoothName: null,
+  lastConnectedAt: null,
 };
 
-// Minimal Web Bluetooth structural interfaces so TypeScript stays strict without extra @types packages
+// Structural Web Bluetooth interfaces (no external @types package required)
 interface BluetoothCharacteristicPropertiesLike {
   write?: boolean;
   writeWithoutResponse?: boolean;
@@ -79,12 +95,20 @@ interface BluetoothRemoteGATTServerLike {
   getPrimaryService: (uuid: string) => Promise<BluetoothRemoteGATTServiceLike>;
 }
 
+interface BluetoothAdvertisingEventLike extends Event {
+  rssi?: number;
+  txPower?: number;
+  device?: BluetoothDeviceLike;
+}
+
 interface BluetoothDeviceLike {
   id: string;
   name?: string;
   gatt?: BluetoothRemoteGATTServerLike;
-  addEventListener: (type: string, listener: () => void) => void;
-  removeEventListener: (type: string, listener: () => void) => void;
+  watchingAdvertisements?: boolean;
+  watchAdvertisements?: (options?: { signal?: AbortSignal }) => Promise<void>;
+  addEventListener: (type: string, listener: (event: Event) => void) => void;
+  removeEventListener: (type: string, listener: (event: Event) => void) => void;
 }
 
 interface NavigatorBluetoothLike {
@@ -93,6 +117,7 @@ interface NavigatorBluetoothLike {
     filters?: Array<{ services?: string[]; namePrefix?: string }>;
     optionalServices?: string[];
   }) => Promise<BluetoothDeviceLike>;
+  getDevices?: () => Promise<BluetoothDeviceLike[]>;
 }
 
 function getNavigatorBluetooth(): NavigatorBluetoothLike | null {
@@ -112,7 +137,7 @@ export function detectPlatformCapabilities(): PlatformCapabilities {
       isMobile: false,
       isStandalonePWA: false,
       hasWebBluetooth: false,
-      hasFileShare: false,
+      hasGetDevices: false,
     };
   }
   const ua = navigator.userAgent || '';
@@ -124,9 +149,9 @@ export function detectPlatformCapabilities(): PlatformCapabilities {
   const isStandalonePWA =
     window.matchMedia?.('(display-mode: standalone)').matches === true ||
     Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
-  const hasWebBluetooth = getNavigatorBluetooth() !== null;
-  const hasFileShare =
-    typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  const bt = getNavigatorBluetooth();
+  const hasWebBluetooth = bt !== null;
+  const hasGetDevices = bt !== null && typeof bt.getDevices === 'function';
 
   return {
     isAndroid,
@@ -134,7 +159,7 @@ export function detectPlatformCapabilities(): PlatformCapabilities {
     isMobile,
     isStandalonePWA,
     hasWebBluetooth,
-    hasFileShare,
+    hasGetDevices,
   };
 }
 
@@ -148,23 +173,6 @@ export function loadDevicePrinterConfig(): DevicePrinterConfig {
     if (!raw) return { ...DEFAULT_CONFIG };
     const parsed = JSON.parse(raw) as Partial<DevicePrinterConfig>;
     return {
-      mode:
-        parsed.mode === 'rawbt' ||
-        parsed.mode === 'bluetooth' ||
-        parsed.mode === 'share-image' ||
-        parsed.mode === 'browser'
-          ? parsed.mode
-          : DEFAULT_CONFIG.mode,
-      rawBtTransport:
-        parsed.rawBtTransport === 'intent' ||
-        parsed.rawBtTransport === 'scheme' ||
-        parsed.rawBtTransport === 'websocket'
-          ? parsed.rawBtTransport
-          : DEFAULT_CONFIG.rawBtTransport,
-      rawBtWsUrl:
-        typeof parsed.rawBtWsUrl === 'string' && parsed.rawBtWsUrl.trim()
-          ? parsed.rawBtWsUrl.trim()
-          : DEFAULT_CONFIG.rawBtWsUrl,
       paperWidthOverride:
         parsed.paperWidthOverride === '58mm' ||
         parsed.paperWidthOverride === '80mm' ||
@@ -177,11 +185,23 @@ export function loadDevicePrinterConfig(): DevicePrinterConfig {
           ? Math.round(parsed.feedLines)
           : DEFAULT_CONFIG.feedLines,
       bleChunkSize:
-        typeof parsed.bleChunkSize === 'number' && parsed.bleChunkSize >= 20 && parsed.bleChunkSize <= 512
+        typeof parsed.bleChunkSize === 'number' &&
+        parsed.bleChunkSize >= 20 &&
+        parsed.bleChunkSize <= 512
           ? Math.round(parsed.bleChunkSize)
           : DEFAULT_CONFIG.bleChunkSize,
+      lastBluetoothId:
+        typeof parsed.lastBluetoothId === 'string' && parsed.lastBluetoothId.trim()
+          ? parsed.lastBluetoothId.trim()
+          : null,
       lastBluetoothName:
-        typeof parsed.lastBluetoothName === 'string' ? parsed.lastBluetoothName : null,
+        typeof parsed.lastBluetoothName === 'string' && parsed.lastBluetoothName.trim()
+          ? parsed.lastBluetoothName.trim()
+          : null,
+      lastConnectedAt:
+        typeof parsed.lastConnectedAt === 'string' && parsed.lastConnectedAt.trim()
+          ? parsed.lastConnectedAt.trim()
+          : null,
     };
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -219,13 +239,108 @@ export function resolveEffectivePaperWidth(
 }
 
 // ============================================================================
-// ESC/POS BINARY RECEIPT ENCODER (58mm = 32 cols, 80mm = 48 cols)
-// Pure ASCII-safe output so every Bluetooth thermal printer renders cleanly.
+// ESC/POS VELVORA LOGO RASTER BITMAP ENCODER (GS v 0 — 1-bit monochrome)
 // ============================================================================
 const ESC = 0x1b;
 const GS = 0x1d;
 const LF = 0x0a;
 
+const cachedLogoEscPos = new Map<PaperWidth, Uint8Array>();
+
+function loadImageSafe(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+function drawVelvoraMarkFallback(ctx: CanvasRenderingContext2D, size: number): void {
+  const scale = size / 64;
+  ctx.save();
+  ctx.scale(scale, scale);
+
+  ctx.fillStyle = '#000000';
+  const leftPetal = new Path2D('M32 57 C 23 46 9 31 11 9 C 22 13 30.5 29 32 57 Z');
+  const rightPetal = new Path2D('M32 57 C 41 46 55 31 53 9 C 42 13 33.5 29 32 57 Z');
+  ctx.fill(leftPetal);
+  ctx.fill(rightPetal);
+
+  ctx.beginPath();
+  ctx.arc(32, 11, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+async function renderVelvoraLogoEscPos(paperWidth: PaperWidth): Promise<Uint8Array> {
+  const cached = cachedLogoEscPos.get(paperWidth);
+  if (cached) return cached;
+
+  const widthPx = paperWidth === '58mm' ? 96 : 120;
+  const heightPx = widthPx;
+  const widthBytes = widthPx / 8;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = widthPx;
+  canvas.height = heightPx;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return new Uint8Array(0);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, widthPx, heightPx);
+
+  const logoImg = await loadImageSafe(VELVORA_LOGO_PATH);
+  if (logoImg) {
+    ctx.drawImage(logoImg, 0, 0, widthPx, heightPx);
+  } else {
+    drawVelvoraMarkFallback(ctx, widthPx);
+  }
+
+  const imageData = ctx.getImageData(0, 0, widthPx, heightPx).data;
+
+  const headerSize = 8;
+  const totalSize = headerSize + widthBytes * heightPx;
+  const out = new Uint8Array(totalSize);
+
+  out[0] = GS;
+  out[1] = 0x76; // 'v'
+  out[2] = 0x30; // '0'
+  out[3] = 0x00; // Normal 1x1 raster mode
+  out[4] = widthBytes & 0xff;
+  out[5] = (widthBytes >> 8) & 0xff;
+  out[6] = heightPx & 0xff;
+  out[7] = (heightPx >> 8) & 0xff;
+
+  let offset = headerSize;
+  for (let y = 0; y < heightPx; y++) {
+    for (let xByte = 0; xByte < widthBytes; xByte++) {
+      let byteVal = 0;
+      for (let bit = 0; bit < 8; bit++) {
+        const x = xByte * 8 + bit;
+        const idx = (y * widthPx + x) * 4;
+        const r = imageData[idx];
+        const g = imageData[idx + 1];
+        const b = imageData[idx + 2];
+        const a = imageData[idx + 3];
+        const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (a > 64 && luminance < 205) {
+          byteVal |= 0x80 >> bit;
+        }
+      }
+      out[offset++] = byteVal;
+    }
+  }
+
+  cachedLogoEscPos.set(paperWidth, out);
+  return out;
+}
+
+// ============================================================================
+// ESC/POS BINARY RECEIPT ENCODER (58mm = 32 cols, 80mm = 48 cols)
+// ============================================================================
 function toPrinterAscii(input: string): string {
   return String(input ?? '')
     .replace(/[\u2018\u2019]/g, "'")
@@ -310,39 +425,50 @@ function formatAmount(currencySymbol: string, value: number): string {
   return `${cur} ${rounded.toLocaleString('en-US')}`;
 }
 
-export function buildEscPosReceipt(
+export async function buildEscPosReceiptWithLogo(
   payload: ReceiptPayload,
   paperWidth: PaperWidth,
   options?: { autoCut?: boolean; feedLines?: number }
-): Uint8Array {
+): Promise<Uint8Array> {
   const cols = paperWidth === '58mm' ? 32 : 48;
   const sep = '-'.repeat(cols);
   const doubleSep = '='.repeat(cols);
   const autoCut = options?.autoCut ?? true;
   const feedLines = options?.feedLines ?? 3;
 
-  const bytes: number[] = [];
+  const chunks: Uint8Array[] = [];
   const pushBytes = (...arr: number[]) => {
-    for (const b of arr) bytes.push(b & 0xff);
+    chunks.push(new Uint8Array(arr.map((b) => b & 0xff)));
   };
   const pushLine = (str: string) => {
     const clean = str.replace(/[^\x20-\x7E]/g, ' ');
+    const buf = new Uint8Array(clean.length + 1);
     for (let i = 0; i < clean.length; i++) {
-      bytes.push(clean.charCodeAt(i) & 0x7f);
+      buf[i] = clean.charCodeAt(i) & 0x7f;
     }
-    bytes.push(LF);
+    buf[clean.length] = LF;
+    chunks.push(buf);
   };
 
-  // Initialize printer
   pushBytes(ESC, 0x40);
+  pushBytes(ESC, 0x61, 0x01);
 
-  // Center aligned store header
-  pushBytes(ESC, 0x61, 0x01); // Center
-  pushBytes(ESC, 0x45, 0x01); // Bold on
-  pushBytes(GS, 0x21, 0x11); // Double width + double height
+  try {
+    const logoBytes = await renderVelvoraLogoEscPos(paperWidth);
+    if (logoBytes.length > 0) {
+      chunks.push(logoBytes);
+      pushBytes(LF);
+    }
+  } catch {
+    // Proceed with text header if canvas raster is unavailable
+  }
+
+  pushBytes(ESC, 0x61, 0x01);
+  pushBytes(ESC, 0x45, 0x01);
+  pushBytes(GS, 0x21, 0x11);
   pushLine(toPrinterAscii(payload.storeName || 'VelVora').toUpperCase());
-  pushBytes(GS, 0x21, 0x00); // Normal size
-  pushBytes(ESC, 0x45, 0x00); // Bold off
+  pushBytes(GS, 0x21, 0x00);
+  pushBytes(ESC, 0x45, 0x00);
 
   if (payload.tagline) {
     for (const line of wrapPrinterText(payload.tagline, cols)) {
@@ -360,7 +486,6 @@ export function buildEscPosReceipt(
     pushBytes(ESC, 0x45, 0x00);
   }
 
-  // Duplicate banner (reprints only)
   if (payload.isDuplicate && !payload.isReturnSlip) {
     pushLine(sep);
     pushBytes(ESC, 0x45, 0x01);
@@ -368,7 +493,6 @@ export function buildEscPosReceipt(
     pushBytes(ESC, 0x45, 0x00);
   }
 
-  // Return slip header
   if (payload.isReturnSlip) {
     pushLine(sep);
     pushBytes(ESC, 0x45, 0x01);
@@ -378,7 +502,6 @@ export function buildEscPosReceipt(
 
   pushLine(sep);
 
-  // Metadata (left aligned)
   pushBytes(ESC, 0x61, 0x00);
   pushLine(
     padEscPosLine(
@@ -417,7 +540,6 @@ export function buildEscPosReceipt(
   pushBytes(ESC, 0x45, 0x00);
   pushLine(sep);
 
-  // Line items
   for (const item of payload.items) {
     for (const nameLine of wrapPrinterText(item.name, cols)) {
       pushLine(nameLine);
@@ -440,7 +562,6 @@ export function buildEscPosReceipt(
 
   pushLine(sep);
 
-  // Totals
   if (!payload.isReturnSlip) {
     pushLine(
       padEscPosLine('Sub Total', formatAmount(payload.currencySymbol, payload.subTotal), cols)
@@ -469,8 +590,8 @@ export function buildEscPosReceipt(
   }
 
   pushLine(doubleSep);
-  pushBytes(ESC, 0x45, 0x01); // Bold on
-  pushBytes(GS, 0x21, 0x01); // Double height
+  pushBytes(ESC, 0x45, 0x01);
+  pushBytes(GS, 0x21, 0x01);
   pushLine(
     padEscPosLine(
       payload.isReturnSlip ? 'TOTAL REFUND' : 'GRAND TOTAL',
@@ -479,8 +600,8 @@ export function buildEscPosReceipt(
       cols
     )
   );
-  pushBytes(GS, 0x21, 0x00); // Normal height
-  pushBytes(ESC, 0x45, 0x00); // Bold off
+  pushBytes(GS, 0x21, 0x00);
+  pushBytes(ESC, 0x45, 0x00);
   pushLine(doubleSep);
 
   if (!payload.isReturnSlip) {
@@ -502,7 +623,6 @@ export function buildEscPosReceipt(
 
   pushLine(sep);
 
-  // Centered footer
   pushBytes(ESC, 0x61, 0x01);
   if (payload.receiptFooter) {
     for (const fLine of wrapPrinterText(payload.receiptFooter, cols)) {
@@ -511,142 +631,27 @@ export function buildEscPosReceipt(
   }
   pushLine(`${toPrinterAscii(payload.storeName || 'VelVora')} POS`);
 
-  // Feed paper cleanly past the tear bar
   for (let i = 0; i < feedLines; i++) {
-    bytes.push(LF);
+    pushBytes(LF);
   }
 
   if (autoCut) {
-    // Partial cut (GS V B 3) — standard ESC/POS
     pushBytes(GS, 0x56, 0x42, 0x03);
   }
 
-  return new Uint8Array(bytes);
-}
-
-export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const sub = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...sub);
+  let totalLength = 0;
+  for (const c of chunks) totalLength += c.length;
+  const merged = new Uint8Array(totalLength);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.length;
   }
-  return btoa(binary);
+  return merged;
 }
 
 // ============================================================================
-// 1. RAWBT ANDROID BLUETOOTH PRINTING (Intent, Scheme, or Local WebSocket)
-// ============================================================================
-export function buildRawBtUri(bytes: Uint8Array, transport: 'intent' | 'scheme'): string {
-  const b64 = uint8ArrayToBase64(bytes);
-  if (transport === 'scheme') {
-    return `rawbt:base64,${b64}`;
-  }
-  return `intent:base64,${b64}#Intent;scheme=rawbt;package=ru.a402d.rawbtprinter;end;`;
-}
-
-function triggerHiddenAnchorUri(uri: string): void {
-  const anchor = document.createElement('a');
-  anchor.href = uri;
-  anchor.style.display = 'none';
-  anchor.rel = 'noopener noreferrer';
-  document.body.appendChild(anchor);
-  anchor.click();
-  window.setTimeout(() => {
-    anchor.remove();
-  }, 500);
-}
-
-function sendViaRawBtWebSocket(bytes: Uint8Array, wsUrl: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch (err) {
-      reject(
-        new Error(
-          err instanceof Error
-            ? `RawBT WebSocket error: ${err.message}`
-            : 'Could not open RawBT WebSocket connection.'
-        )
-      );
-      return;
-    }
-
-    const timer = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
-      reject(
-        new Error(
-          'RawBT WebSocket timed out. Enable WebSocket server in RawBT settings or switch RawBT Delivery to "Android Intent (Chrome / PWA)".'
-        )
-      );
-    }, 4500);
-
-    ws.onopen = () => {
-      try {
-        ws.send(new Uint8Array(bytes));
-        window.setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timer);
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          resolve();
-        }, 250);
-      } catch (err) {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error('Failed sending receipt to RawBT WebSocket.'));
-      }
-    };
-
-    ws.onerror = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      reject(
-        new Error(
-          'Could not reach RawBT WebSocket (localhost:40213). Switch RawBT Delivery to "Android Intent (Chrome / PWA)" for zero-setup printing.'
-        )
-      );
-    };
-  });
-}
-
-export async function printViaRawBT(
-  payload: ReceiptPayload,
-  paperWidth: PaperWidth,
-  config: DevicePrinterConfig = loadDevicePrinterConfig()
-): Promise<string> {
-  const escposBytes = buildEscPosReceipt(payload, paperWidth, {
-    autoCut: config.autoCut,
-    feedLines: config.feedLines,
-  });
-
-  if (config.rawBtTransport === 'websocket') {
-    await sendViaRawBtWebSocket(escposBytes, config.rawBtWsUrl);
-    return `Sent ${paperWidth} receipt to RawBT WebSocket printer.`;
-  }
-
-  const uri = buildRawBtUri(escposBytes, config.rawBtTransport);
-  triggerHiddenAnchorUri(uri);
-  return `Sent ${paperWidth} ESC/POS receipt to RawBT Bluetooth printer.`;
-}
-
-// ============================================================================
-// 2. DIRECT WEB BLUETOOTH (BLE) PRINTER MANAGER
-// Works on Android Chrome/PWA, Desktop Chrome/Edge, and iOS Bluefy Browser.
+// DIRECT BLUETOOTH (BLE) PRINTER MANAGER + PERSISTENT AUTO-RECONNECT + RSSI
 // ============================================================================
 const THERMAL_BLE_SERVICES = [
   '000018f0-0000-1000-8000-00805f9b34fb', // Standard ESC/POS BLE
@@ -673,27 +678,67 @@ const PREFERRED_WRITE_CHAR_UUIDS = new Set([
 
 let activeBleDevice: BluetoothDeviceLike | null = null;
 let activeBleChar: BluetoothRemoteGATTCharacteristicLike | null = null;
-let disconnectHandlerRef: (() => void) | null = null;
+let disconnectHandlerRef: ((ev: Event) => void) | null = null;
+let advertisementHandlerRef: ((ev: Event) => void) | null = null;
+let watchAbortController: AbortController | null = null;
+let manualDisconnectRequested = false;
+let reconnectTimerRef: number | null = null;
 
-let bleState: BluetoothPrinterState = {
-  supported: getNavigatorBluetooth() !== null,
-  connected: false,
-  connecting: false,
-  deviceName: null,
-  deviceId: null,
-  lastError: null,
-};
+function createInitialBleState(): BluetoothPrinterState {
+  const bt = getNavigatorBluetooth();
+  const cfg = loadDevicePrinterConfig();
+  const hasSaved = Boolean(cfg.lastBluetoothId || cfg.lastBluetoothName);
+  return {
+    supported: bt !== null,
+    getDevicesSupported: bt !== null && typeof bt.getDevices === 'function',
+    watchAdvertisementsSupported: false,
+    status: hasSaved ? 'saved-standby' : 'not-paired',
+    connected: false,
+    connecting: false,
+    savedDeviceId: cfg.lastBluetoothId,
+    savedDeviceName: cfg.lastBluetoothName,
+    deviceName: cfg.lastBluetoothName,
+    deviceId: cfg.lastBluetoothId,
+    rssi: null,
+    txPower: null,
+    rssiUpdatedAt: null,
+    rssiHistory: [],
+    watchingAdvertisements: false,
+    gattLatencyMs: null,
+    serviceUuid: null,
+    characteristicUuid: null,
+    writeMode: null,
+    bleChunkSize: cfg.bleChunkSize,
+    lastConnectedAt: cfg.lastConnectedAt,
+    lastPingAt: null,
+    reconnectAttempts: 0,
+    lastError: null,
+  };
+}
+
+let bleState: BluetoothPrinterState = createInitialBleState();
 
 type BleListener = (state: BluetoothPrinterState) => void;
 const bleListeners = new Set<BleListener>();
 
 function updateBleState(patch: Partial<BluetoothPrinterState>) {
-  bleState = { ...bleState, ...patch, supported: getNavigatorBluetooth() !== null };
+  const bt = getNavigatorBluetooth();
+  bleState = {
+    ...bleState,
+    ...patch,
+    supported: bt !== null,
+    getDevicesSupported: bt !== null && typeof bt.getDevices === 'function',
+  };
   bleListeners.forEach((l) => l(bleState));
 }
 
 export function getBluetoothPrinterState(): BluetoothPrinterState {
-  return { ...bleState, supported: getNavigatorBluetooth() !== null };
+  const bt = getNavigatorBluetooth();
+  return {
+    ...bleState,
+    supported: bt !== null,
+    getDevicesSupported: bt !== null && typeof bt.getDevices === 'function',
+  };
 }
 
 export function subscribeBluetoothPrinterState(listener: BleListener): () => void {
@@ -703,16 +748,108 @@ export function subscribeBluetoothPrinterState(listener: BleListener): () => voi
   };
 }
 
+function stopAdvertisementWatcher(): void {
+  if (watchAbortController) {
+    try {
+      watchAbortController.abort();
+    } catch {
+      // ignore
+    }
+    watchAbortController = null;
+  }
+  if (activeBleDevice && advertisementHandlerRef) {
+    try {
+      activeBleDevice.removeEventListener('advertisementreceived', advertisementHandlerRef);
+    } catch {
+      // ignore
+    }
+    advertisementHandlerRef = null;
+  }
+  updateBleState({ watchingAdvertisements: false });
+}
+
+async function startAdvertisementWatcher(
+  device: BluetoothDeviceLike,
+  autoReconnectOnPacket = false
+): Promise<boolean> {
+  if (typeof device.watchAdvertisements !== 'function') {
+    updateBleState({
+      watchAdvertisementsSupported: false,
+      watchingAdvertisements: false,
+    });
+    return false;
+  }
+
+  stopAdvertisementWatcher();
+
+  advertisementHandlerRef = (ev: Event) => {
+    const adv = ev as BluetoothAdvertisingEventLike;
+    const rawRssi = typeof adv.rssi === 'number' && Number.isFinite(adv.rssi) ? adv.rssi : null;
+    const rawTx =
+      typeof adv.txPower === 'number' && Number.isFinite(adv.txPower) ? adv.txPower : null;
+    const nowIso = new Date().toISOString();
+
+    if (rawRssi !== null) {
+      const nextHistory = [...bleState.rssiHistory, rawRssi].slice(-12);
+      updateBleState({
+        rssi: rawRssi,
+        txPower: rawTx ?? bleState.txPower,
+        rssiUpdatedAt: nowIso,
+        rssiHistory: nextHistory,
+      });
+    }
+
+    // If printer came back in range / powered on while in standby, reconnect automatically
+    if (
+      autoReconnectOnPacket &&
+      !manualDisconnectRequested &&
+      !device.gatt?.connected &&
+      !bleState.connecting
+    ) {
+      void connectToExistingDevice(device, { silent: true });
+    }
+  };
+
+  device.addEventListener('advertisementreceived', advertisementHandlerRef);
+
+  try {
+    watchAbortController = new AbortController();
+    await device.watchAdvertisements({ signal: watchAbortController.signal });
+    updateBleState({
+      watchAdvertisementsSupported: true,
+      watchingAdvertisements: true,
+    });
+    return true;
+  } catch {
+    // Some Chrome/Android/Bluefy builds throw NotSupportedError without experimental flag
+    if (advertisementHandlerRef) {
+      device.removeEventListener('advertisementreceived', advertisementHandlerRef);
+      advertisementHandlerRef = null;
+    }
+    watchAbortController = null;
+    updateBleState({
+      watchAdvertisementsSupported: false,
+      watchingAdvertisements: false,
+    });
+    return false;
+  }
+}
+
+interface ResolvedCharacteristicInfo {
+  serviceUuid: string;
+  characteristic: BluetoothRemoteGATTCharacteristicLike;
+  writeMode: 'writeWithoutResponse' | 'writeWithResponse' | 'writeValue';
+}
+
 async function resolveWritableCharacteristic(
   server: BluetoothRemoteGATTServerLike
-): Promise<BluetoothRemoteGATTCharacteristicLike> {
+): Promise<ResolvedCharacteristicInfo> {
   const discoveredServices: BluetoothRemoteGATTServiceLike[] = [];
 
   try {
     const all = await server.getPrimaryServices();
     discoveredServices.push(...all);
   } catch {
-    // Some Android/iOS BLE stacks restrict getPrimaryServices() — probe known UUIDs individually
     for (const uuid of THERMAL_BLE_SERVICES) {
       try {
         const svc = await server.getPrimaryService(uuid);
@@ -723,7 +860,7 @@ async function resolveWritableCharacteristic(
     }
   }
 
-  let fallbackWritable: BluetoothRemoteGATTCharacteristicLike | null = null;
+  let fallback: ResolvedCharacteristicInfo | null = null;
 
   for (const service of discoveredServices) {
     let chars: BluetoothRemoteGATTCharacteristicLike[] = [];
@@ -735,72 +872,254 @@ async function resolveWritableCharacteristic(
     for (const ch of chars) {
       const canWrite = Boolean(ch.properties?.writeWithoutResponse || ch.properties?.write);
       if (!canWrite) continue;
+      const writeMode: ResolvedCharacteristicInfo['writeMode'] =
+        Boolean(ch.properties?.writeWithoutResponse) &&
+        typeof ch.writeValueWithoutResponse === 'function'
+          ? 'writeWithoutResponse'
+          : typeof ch.writeValueWithResponse === 'function'
+            ? 'writeWithResponse'
+            : 'writeValue';
+
+      const info: ResolvedCharacteristicInfo = {
+        serviceUuid: service.uuid,
+        characteristic: ch,
+        writeMode,
+      };
       if (PREFERRED_WRITE_CHAR_UUIDS.has(ch.uuid.toLowerCase())) {
-        return ch;
+        return info;
       }
-      if (!fallbackWritable) {
-        fallbackWritable = ch;
+      if (!fallback) {
+        fallback = info;
       }
     }
   }
 
-  if (fallbackWritable) return fallbackWritable;
+  if (fallback) return fallback;
   throw new Error(
-    'This Bluetooth device has no writable BLE thermal print characteristic. If it is a Classic Bluetooth (SPP) printer, use RawBT mode on Android or Share to Printer App on iOS.'
+    'This Bluetooth device does not expose a writable BLE thermal printer characteristic.'
   );
 }
 
-export async function connectBluetoothPrinter(): Promise<BluetoothPrinterState> {
+function attachDeviceListeners(device: BluetoothDeviceLike): void {
+  if (activeBleDevice && activeBleDevice !== device && disconnectHandlerRef) {
+    activeBleDevice.removeEventListener('gattserverdisconnected', disconnectHandlerRef);
+  }
+  if (disconnectHandlerRef) {
+    device.removeEventListener('gattserverdisconnected', disconnectHandlerRef);
+  }
+
+  disconnectHandlerRef = () => {
+    activeBleChar = null;
+    if (manualDisconnectRequested) {
+      updateBleState({
+        status: bleState.savedDeviceId ? 'saved-standby' : 'disconnected',
+        connected: false,
+        connecting: false,
+      });
+      return;
+    }
+
+    // Unexpected disconnect (printer slept or moved out of range): attempt automatic reconnect
+    updateBleState({
+      status: 'reconnecting',
+      connected: false,
+      connecting: false,
+    });
+
+    if (reconnectTimerRef !== null) {
+      window.clearTimeout(reconnectTimerRef);
+    }
+    if (bleState.reconnectAttempts < 2 && activeBleDevice === device) {
+      reconnectTimerRef = window.setTimeout(() => {
+        if (manualDisconnectRequested || activeBleDevice !== device || device.gatt?.connected) {
+          return;
+        }
+        updateBleState({ reconnectAttempts: bleState.reconnectAttempts + 1 });
+        void connectToExistingDevice(device, { silent: true }).catch(() => {
+          // If printer is still off/out of range, watch advertisements so it wakes cleanly
+          void startAdvertisementWatcher(device, true);
+        });
+      }, 2000);
+    } else {
+      updateBleState({ status: 'saved-standby' });
+      void startAdvertisementWatcher(device, true);
+    }
+  };
+
+  device.addEventListener('gattserverdisconnected', disconnectHandlerRef);
+}
+
+async function connectToExistingDevice(
+  device: BluetoothDeviceLike,
+  options?: { silent?: boolean }
+): Promise<BluetoothPrinterState> {
+  if (!device.gatt) {
+    throw new Error('Selected Bluetooth device does not expose a GATT server.');
+  }
+
+  manualDisconnectRequested = false;
+  if (reconnectTimerRef !== null) {
+    window.clearTimeout(reconnectTimerRef);
+    reconnectTimerRef = null;
+  }
+
+  updateBleState({
+    status: bleState.reconnectAttempts > 0 ? 'reconnecting' : 'connecting',
+    connecting: true,
+    lastError: options?.silent ? bleState.lastError : null,
+  });
+
+  const startedAt = performance.now();
+  try {
+    // Capture a quick advertisement RSSI sample before GATT connect if supported
+    void startAdvertisementWatcher(device, false);
+
+    const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
+    const resolved = await resolveWritableCharacteristic(server);
+    const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+
+    activeBleDevice = device;
+    activeBleChar = resolved.characteristic;
+    attachDeviceListeners(device);
+
+    const name = device.name || loadDevicePrinterConfig().lastBluetoothName || 'Bluetooth Thermal Printer';
+    const connectedAt = new Date().toISOString();
+    const cfg = saveDevicePrinterConfig({
+      lastBluetoothId: device.id,
+      lastBluetoothName: name,
+      lastConnectedAt: connectedAt,
+    });
+
+    updateBleState({
+      status: 'connected',
+      connected: true,
+      connecting: false,
+      savedDeviceId: device.id,
+      savedDeviceName: name,
+      deviceName: name,
+      deviceId: device.id,
+      gattLatencyMs: latencyMs,
+      serviceUuid: resolved.serviceUuid,
+      characteristicUuid: resolved.characteristic.uuid,
+      writeMode: resolved.writeMode,
+      bleChunkSize: cfg.bleChunkSize,
+      lastConnectedAt: connectedAt,
+      lastPingAt: connectedAt,
+      reconnectAttempts: 0,
+      lastError: null,
+      watchAdvertisementsSupported: typeof device.watchAdvertisements === 'function',
+    });
+    return getBluetoothPrinterState();
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'Failed to reconnect to saved Bluetooth printer.';
+    const hasSaved = Boolean(bleState.savedDeviceId || device.id);
+    updateBleState({
+      status: hasSaved ? 'saved-standby' : 'disconnected',
+      connecting: false,
+      connected: false,
+      lastError: options?.silent ? bleState.lastError : msg,
+    });
+    throw new Error(msg);
+  }
+}
+
+/**
+ * Automatically restores and connects to the previously paired Bluetooth thermal printer
+ * using Web Bluetooth `getDevices()` — so once paired, users do not need to pair again.
+ */
+export async function restoreSavedBluetoothPrinter(options?: {
+  silent?: boolean;
+}): Promise<BluetoothPrinterState | null> {
+  if (activeBleDevice?.gatt?.connected && activeBleChar) {
+    return getBluetoothPrinterState();
+  }
+
+  const bt = getNavigatorBluetooth();
+  if (!bt || typeof bt.getDevices !== 'function') {
+    return null;
+  }
+
+  const cfg = loadDevicePrinterConfig();
+  let permittedDevices: BluetoothDeviceLike[] = [];
+  try {
+    permittedDevices = await bt.getDevices();
+  } catch {
+    return null;
+  }
+
+  if (permittedDevices.length === 0) {
+    return null;
+  }
+
+  const matched =
+    (cfg.lastBluetoothId
+      ? permittedDevices.find((d) => d.id === cfg.lastBluetoothId)
+      : undefined) ??
+    (cfg.lastBluetoothName
+      ? permittedDevices.find((d) => d.name && d.name === cfg.lastBluetoothName)
+      : undefined) ??
+    permittedDevices[0];
+
+  if (!matched) return null;
+
+  activeBleDevice = matched;
+  const savedName = matched.name || cfg.lastBluetoothName || 'Bluetooth Thermal Printer';
+  saveDevicePrinterConfig({
+    lastBluetoothId: matched.id,
+    lastBluetoothName: savedName,
+  });
+  updateBleState({
+    savedDeviceId: matched.id,
+    savedDeviceName: savedName,
+    deviceId: matched.id,
+    deviceName: savedName,
+    watchAdvertisementsSupported: typeof matched.watchAdvertisements === 'function',
+  });
+
+  try {
+    return await connectToExistingDevice(matched, { silent: options?.silent });
+  } catch (err) {
+    // Printer may currently be turned off — watch advertisements so it auto-connects when turned on
+    void startAdvertisementWatcher(matched, true);
+    if (!options?.silent) throw err;
+    return null;
+  }
+}
+
+export async function connectBluetoothPrinter(options?: {
+  forcePicker?: boolean;
+}): Promise<BluetoothPrinterState> {
   const bt = getNavigatorBluetooth();
   if (!bt) {
     const msg = detectPlatformCapabilities().isIOS
-      ? 'Apple Safari does not support Web Bluetooth. On iPhone/iPad, use "Share to Printer App" or open VelVora POS in the free Bluefy Web BLE browser.'
-      : 'Web Bluetooth is not supported in this browser. Use Chrome/Edge on Android or select RawBT mode.';
+      ? 'iOS Safari does not expose Web Bluetooth. Open VelVora POS in Bluefy — Web BLE Browser (free on App Store) to connect your Bluetooth thermal printer.'
+      : 'Web Bluetooth is not supported in this browser. Open VelVora POS in Chrome or Edge to connect your Bluetooth thermal printer.';
     updateBleState({ lastError: msg, connecting: false });
     throw new Error(msg);
   }
 
-  updateBleState({ connecting: true, lastError: null });
+  // Try reconnecting to already-saved paired printer first unless user explicitly asked to pick another
+  if (!options?.forcePicker) {
+    try {
+      const restored = await restoreSavedBluetoothPrinter({ silent: true });
+      if (restored?.connected) {
+        return restored;
+      }
+    } catch {
+      // Fall through to picker if saved device is unavailable
+    }
+  }
+
+  manualDisconnectRequested = false;
+  updateBleState({ status: 'connecting', connecting: true, lastError: null });
   try {
     const device = await bt.requestDevice({
       acceptAllDevices: true,
       optionalServices: THERMAL_BLE_SERVICES,
     });
 
-    if (!device.gatt) {
-      throw new Error('Selected Bluetooth device does not expose a GATT server.');
-    }
-
-    // Clean up prior device listener
-    if (activeBleDevice && disconnectHandlerRef) {
-      activeBleDevice.removeEventListener('gattserverdisconnected', disconnectHandlerRef);
-    }
-
-    const server = await device.gatt.connect();
-    const writable = await resolveWritableCharacteristic(server);
-
-    activeBleDevice = device;
-    activeBleChar = writable;
-
-    disconnectHandlerRef = () => {
-      activeBleChar = null;
-      updateBleState({
-        connected: false,
-        connecting: false,
-      });
-    };
-    device.addEventListener('gattserverdisconnected', disconnectHandlerRef);
-
-    const name = device.name || 'Bluetooth Thermal Printer';
-    saveDevicePrinterConfig({ lastBluetoothName: name });
-    updateBleState({
-      connected: true,
-      connecting: false,
-      deviceName: name,
-      deviceId: device.id,
-      lastError: null,
-    });
-    return getBluetoothPrinterState();
+    return await connectToExistingDevice(device, { silent: false });
   } catch (err) {
     const isCancel =
       err instanceof Error &&
@@ -810,7 +1129,13 @@ export async function connectBluetoothPrinter(): Promise<BluetoothPrinterState> 
       : err instanceof Error
         ? err.message
         : 'Failed to connect to Bluetooth printer.';
+    const hasSaved = Boolean(bleState.savedDeviceId || bleState.savedDeviceName);
     updateBleState({
+      status: activeBleDevice?.gatt?.connected
+        ? 'connected'
+        : hasSaved
+          ? 'saved-standby'
+          : 'not-paired',
       connecting: false,
       connected: Boolean(activeBleDevice?.gatt?.connected && activeBleChar),
       lastError: isCancel ? null : msg,
@@ -820,6 +1145,40 @@ export async function connectBluetoothPrinter(): Promise<BluetoothPrinterState> 
 }
 
 export function disconnectBluetoothPrinter(): void {
+  manualDisconnectRequested = true;
+  if (reconnectTimerRef !== null) {
+    window.clearTimeout(reconnectTimerRef);
+    reconnectTimerRef = null;
+  }
+  stopAdvertisementWatcher();
+  try {
+    if (activeBleDevice?.gatt?.connected) {
+      activeBleDevice.gatt.disconnect();
+    }
+  } catch {
+    // ignore
+  } finally {
+    activeBleChar = null;
+    const cfg = loadDevicePrinterConfig();
+    const hasSaved = Boolean(cfg.lastBluetoothId || cfg.lastBluetoothName);
+    updateBleState({
+      status: hasSaved ? 'saved-standby' : 'disconnected',
+      connected: false,
+      connecting: false,
+      gattLatencyMs: null,
+      reconnectAttempts: 0,
+      lastError: null,
+    });
+  }
+}
+
+export function forgetSavedBluetoothPrinter(): void {
+  manualDisconnectRequested = true;
+  if (reconnectTimerRef !== null) {
+    window.clearTimeout(reconnectTimerRef);
+    reconnectTimerRef = null;
+  }
+  stopAdvertisementWatcher();
   try {
     if (activeBleDevice && disconnectHandlerRef) {
       activeBleDevice.removeEventListener('gattserverdisconnected', disconnectHandlerRef);
@@ -833,13 +1192,108 @@ export function disconnectBluetoothPrinter(): void {
     activeBleDevice = null;
     activeBleChar = null;
     disconnectHandlerRef = null;
+    saveDevicePrinterConfig({
+      lastBluetoothId: null,
+      lastBluetoothName: null,
+      lastConnectedAt: null,
+    });
     updateBleState({
+      status: 'not-paired',
       connected: false,
       connecting: false,
+      savedDeviceId: null,
+      savedDeviceName: null,
       deviceName: null,
       deviceId: null,
+      rssi: null,
+      txPower: null,
+      rssiUpdatedAt: null,
+      rssiHistory: [],
+      watchingAdvertisements: false,
+      gattLatencyMs: null,
+      serviceUuid: null,
+      characteristicUuid: null,
+      writeMode: null,
+      lastConnectedAt: null,
+      lastPingAt: null,
+      reconnectAttempts: 0,
       lastError: null,
     });
+  }
+}
+
+/**
+ * Runs a live Bluetooth diagnostic check:
+ * - Restores/verifies the saved paired device if not yet connected
+ * - Probes GATT primary services round-trip latency (ms)
+ * - Starts/refreshes BLE advertisement watcher to capture raw RSSI (dBm) & TX Power
+ */
+export async function runBluetoothDiagnostics(): Promise<BluetoothPrinterState> {
+  if (!activeBleDevice) {
+    await restoreSavedBluetoothPrinter({ silent: true });
+  }
+
+  const device = activeBleDevice;
+  if (!device) {
+    updateBleState({
+      lastPingAt: new Date().toISOString(),
+    });
+    return getBluetoothPrinterState();
+  }
+
+  // Trigger or refresh advertisement watcher to sample raw RSSI (dBm)
+  void startAdvertisementWatcher(device, false);
+
+  if (!device.gatt) {
+    return getBluetoothPrinterState();
+  }
+
+  const pingStarted = performance.now();
+  try {
+    const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
+    const resolved = await resolveWritableCharacteristic(server);
+    const latencyMs = Math.max(1, Math.round(performance.now() - pingStarted));
+
+    activeBleChar = resolved.characteristic;
+    attachDeviceListeners(device);
+
+    const nowIso = new Date().toISOString();
+    const name = device.name || bleState.savedDeviceName || 'Bluetooth Thermal Printer';
+    saveDevicePrinterConfig({
+      lastBluetoothId: device.id,
+      lastBluetoothName: name,
+      lastConnectedAt: nowIso,
+    });
+
+    updateBleState({
+      status: 'connected',
+      connected: true,
+      connecting: false,
+      deviceId: device.id,
+      deviceName: name,
+      savedDeviceId: device.id,
+      savedDeviceName: name,
+      gattLatencyMs: latencyMs,
+      serviceUuid: resolved.serviceUuid,
+      characteristicUuid: resolved.characteristic.uuid,
+      writeMode: resolved.writeMode,
+      lastConnectedAt: nowIso,
+      lastPingAt: nowIso,
+      lastError: null,
+    });
+    return getBluetoothPrinterState();
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'Printer did not respond to Bluetooth diagnostic ping.';
+    updateBleState({
+      status: bleState.savedDeviceId ? 'saved-standby' : 'disconnected',
+      connected: false,
+      connecting: false,
+      gattLatencyMs: null,
+      lastPingAt: new Date().toISOString(),
+      lastError: msg,
+    });
+    throw new Error(msg);
   }
 }
 
@@ -847,24 +1301,25 @@ async function ensureConnectedBleCharacteristic(): Promise<BluetoothRemoteGATTCh
   if (activeBleDevice?.gatt?.connected && activeBleChar) {
     return activeBleChar;
   }
+
+  // 1. Try reconnecting directly to in-memory paired device handle (zero popup)
   if (activeBleDevice?.gatt) {
-    updateBleState({ connecting: true, lastError: null });
     try {
-      const server = await activeBleDevice.gatt.connect();
-      const writable = await resolveWritableCharacteristic(server);
-      activeBleChar = writable;
-      updateBleState({
-        connected: true,
-        connecting: false,
-        deviceName: activeBleDevice.name || 'Bluetooth Thermal Printer',
-        deviceId: activeBleDevice.id,
-      });
-      return writable;
+      await connectToExistingDevice(activeBleDevice, { silent: true });
+      if (activeBleChar) return activeBleChar;
     } catch {
-      updateBleState({ connected: false, connecting: false });
+      // fall through to getDevices / picker
     }
   }
-  await connectBluetoothPrinter();
+
+  // 2. Try restoring previously paired device from Web Bluetooth getDevices() (zero popup!)
+  const restored = await restoreSavedBluetoothPrinter({ silent: true });
+  if (restored?.connected && activeBleChar) {
+    return activeBleChar;
+  }
+
+  // 3. Only prompt Bluetooth pairing dialog if no saved device could be auto-connected
+  await connectBluetoothPrinter({ forcePicker: true });
   if (!activeBleChar) {
     throw new Error('Bluetooth thermal printer is not connected.');
   }
@@ -881,7 +1336,9 @@ async function writeChunkedToBle(
     typeof characteristic.writeValueWithoutResponse === 'function';
 
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    const slice = bytes.slice(offset, Math.min(offset + chunkSize, bytes.length));
+    const slice = new Uint8Array(
+      bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length))
+    );
     if (useWithoutResponse && characteristic.writeValueWithoutResponse) {
       await characteristic.writeValueWithoutResponse(slice);
     } else if (typeof characteristic.writeValueWithResponse === 'function') {
@@ -891,7 +1348,6 @@ async function writeChunkedToBle(
     } else {
       throw new Error('Bluetooth characteristic does not support write operations.');
     }
-    // Gentle pacing prevents buffer overrun on portable 58mm/80mm Bluetooth thermal printers
     await new Promise((r) => window.setTimeout(r, 25));
   }
 }
@@ -902,409 +1358,32 @@ export async function printViaBluetooth(
   config: DevicePrinterConfig = loadDevicePrinterConfig()
 ): Promise<string> {
   const characteristic = await ensureConnectedBleCharacteristic();
-  const escposBytes = buildEscPosReceipt(payload, paperWidth, {
+  const escposBytes = await buildEscPosReceiptWithLogo(payload, paperWidth, {
     autoCut: config.autoCut,
     feedLines: config.feedLines,
   });
 
+  const startedAt = performance.now();
   try {
     await writeChunkedToBle(characteristic, escposBytes, config.bleChunkSize || 100);
   } catch (err) {
-    // Automatic fallback to strict 20-byte BLE MTU packets for legacy BLE thermal modules
     if ((config.bleChunkSize || 100) > 20) {
       await writeChunkedToBle(characteristic, escposBytes, 20);
       saveDevicePrinterConfig({ bleChunkSize: 20 });
+      updateBleState({ bleChunkSize: 20 });
     } else {
-      throw err instanceof Error ? err : new Error('Bluetooth print write failed.');
+      const msg = err instanceof Error ? err.message : 'Bluetooth print write failed.';
+      updateBleState({ lastError: msg });
+      throw new Error(msg);
     }
   }
 
-  return `Printed ${paperWidth} receipt on ${bleState.deviceName || 'Bluetooth Thermal Printer'}.`;
-}
-
-// ============================================================================
-// 3. HIGH-CONTRAST THERMAL PNG RECEIPT GENERATOR + iOS/MOBILE SHARE SHEET
-// Produces authentic 384px (58mm) or 576px (80mm) crisp black-on-white thermal
-// receipt images for iOS Bluetooth printer apps, RawBT image share, & WhatsApp.
-// ============================================================================
-function loadImageSafe(src: string): Promise<HTMLImageElement | null> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = src;
+  const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+  updateBleState({
+    lastPingAt: new Date().toISOString(),
+    lastError: null,
+    gattLatencyMs: bleState.gattLatencyMs ?? elapsedMs,
   });
-}
 
-function wrapCanvasText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number
-): string[] {
-  const clean = String(text ?? '').trim();
-  if (!clean) return [];
-  const words = clean.split(/\s+/);
-  const lines: string[] = [];
-  let current = '';
-
-  for (const word of words) {
-    const candidate = current ? `${current} ${word}` : word;
-    if (ctx.measureText(candidate).width <= maxWidth) {
-      current = candidate;
-    } else {
-      if (current) lines.push(current);
-      current = word;
-    }
-  }
-  if (current) lines.push(current);
-  return lines;
-}
-
-export async function renderThermalReceiptPngBlob(
-  payload: ReceiptPayload,
-  paperWidth: PaperWidth
-): Promise<Blob> {
-  const is58 = paperWidth === '58mm';
-  const width = is58 ? 384 : 576; // 203 DPI authentic thermal head dot width
-  const padX = is58 ? 16 : 24;
-  const contentW = width - padX * 2;
-  const baseFont = is58 ? 17 : 21;
-  const smallFont = is58 ? 15 : 18;
-  const titleFont = is58 ? 32 : 40;
-  const lineH = is58 ? 24 : 30;
-  const smallLineH = is58 ? 20 : 25;
-
-  const logoImg = await loadImageSafe(VELVORA_LOGO_PATH);
-
-  // Use a scratch canvas for measuring height, then draw cleanly on exact-height canvas
-  const measureCanvas = document.createElement('canvas');
-  const mctx = measureCanvas.getContext('2d');
-  if (!mctx) throw new Error('Canvas rendering unavailable in this browser.');
-
-  type DrawOp = (ctx: CanvasRenderingContext2D) => void;
-  const ops: DrawOp[] = [];
-  let y = is58 ? 18 : 24;
-
-  const addDashedRule = (thick = false) => {
-    const ruleY = y + 6;
-    ops.push((ctx) => {
-      ctx.save();
-      ctx.strokeStyle = '#000000';
-      ctx.lineWidth = thick ? 2.5 : 1.5;
-      ctx.setLineDash(thick ? [] : [6, 5]);
-      ctx.beginPath();
-      ctx.moveTo(padX, ruleY);
-      ctx.lineTo(width - padX, ruleY);
-      ctx.stroke();
-      ctx.restore();
-    });
-    y += 16;
-  };
-
-  const addCentered = (text: string, font: string, lh: number) => {
-    mctx.font = font;
-    const lines = wrapCanvasText(mctx, text, contentW);
-    for (const line of lines) {
-      const drawY = y + lh - 4;
-      ops.push((ctx) => {
-        ctx.font = font;
-        ctx.fillStyle = '#000000';
-        ctx.textAlign = 'center';
-        ctx.fillText(line, width / 2, drawY);
-      });
-      y += lh;
-    }
-  };
-
-  const addLeftRight = (left: string, right: string, font: string, lh: number) => {
-    const drawY = y + lh - 4;
-    ops.push((ctx) => {
-      ctx.font = font;
-      ctx.fillStyle = '#000000';
-      ctx.textAlign = 'right';
-      const rightW = ctx.measureText(right).width;
-      ctx.fillText(right, width - padX, drawY);
-      ctx.textAlign = 'left';
-      const maxLeftW = Math.max(40, contentW - rightW - 10);
-      let leftText = left;
-      while (leftText.length > 3 && ctx.measureText(leftText).width > maxLeftW) {
-        leftText = leftText.slice(0, -1);
-      }
-      ctx.fillText(leftText, padX, drawY);
-    });
-    y += lh;
-  };
-
-  // Logo
-  if (logoImg) {
-    const logoSize = is58 ? 54 : 68;
-    const drawY = y;
-    ops.push((ctx) => {
-      ctx.drawImage(logoImg, (width - logoSize) / 2, drawY, logoSize, logoSize);
-    });
-    y += logoSize + 8;
-  }
-
-  // Store Header
-  addCentered(
-    (payload.storeName || 'VelVora').toUpperCase(),
-    `700 ${titleFont}px Georgia, serif`,
-    titleFont + 6
-  );
-  if (payload.tagline) {
-    addCentered(payload.tagline, `600 ${smallFont}px sans-serif`, smallLineH);
-  }
-  if (payload.address) {
-    y += 2;
-    addCentered(payload.address, `500 ${smallFont}px sans-serif`, smallLineH);
-  }
-  if (payload.phone) {
-    addCentered(`Contact: ${payload.phone}`, `700 ${smallFont}px monospace`, smallLineH + 2);
-  }
-
-  if (payload.isDuplicate && !payload.isReturnSlip) {
-    addDashedRule(true);
-    addCentered('*** DUPLICATE COPY ***', `700 ${baseFont}px monospace`, lineH);
-  }
-
-  if (payload.isReturnSlip) {
-    addDashedRule(true);
-    addCentered('RETURN CREDIT SLIP (7-DAY)', `700 ${baseFont}px sans-serif`, lineH);
-  }
-
-  addDashedRule();
-
-  // Metadata
-  const monoNormal = `500 ${smallFont}px monospace`;
-  const monoBold = `700 ${smallFont}px monospace`;
-  addLeftRight(payload.isReturnSlip ? 'Return #' : 'Bill #', payload.billNumber, monoBold, smallLineH);
-  if (payload.isReturnSlip && payload.originalBillNumber) {
-    addLeftRight('Original Bill', payload.originalBillNumber, monoNormal, smallLineH);
-  }
-  addLeftRight('Date', formatReceiptDate(payload.createdAt), monoNormal, smallLineH);
-  addLeftRight('Customer', payload.customerName || 'Walk-in', monoNormal, smallLineH);
-  addLeftRight(
-    payload.isReturnSlip ? 'Staff' : 'Cashier',
-    `${payload.cashierName} (${String(payload.paymentMethod).replace('_', ' ').toUpperCase()})`,
-    monoNormal,
-    smallLineH
-  );
-  if (payload.isReturnSlip && payload.returnReason) {
-    mctx.font = monoNormal;
-    for (const rLine of wrapCanvasText(mctx, `Reason: ${payload.returnReason}`, contentW)) {
-      const drawY = y + smallLineH - 4;
-      ops.push((ctx) => {
-        ctx.font = monoNormal;
-        ctx.fillStyle = '#000000';
-        ctx.textAlign = 'left';
-        ctx.fillText(rLine, padX, drawY);
-      });
-      y += smallLineH;
-    }
-  }
-
-  addDashedRule();
-  addLeftRight(
-    payload.isReturnSlip ? 'RETURNED ITEM' : 'ITEM',
-    payload.isReturnSlip ? 'REFUND' : 'TOTAL',
-    monoBold,
-    smallLineH
-  );
-  addDashedRule();
-
-  // Items
-  const itemTitleFont = `700 ${smallFont}px sans-serif`;
-  for (const item of payload.items) {
-    mctx.font = itemTitleFont;
-    for (const nLine of wrapCanvasText(mctx, item.name, contentW)) {
-      const drawY = y + smallLineH - 4;
-      ops.push((ctx) => {
-        ctx.font = itemTitleFont;
-        ctx.fillStyle = '#000000';
-        ctx.textAlign = 'left';
-        ctx.fillText(nLine, padX, drawY);
-      });
-      y += smallLineH;
-    }
-
-    const meta = [item.size, item.color].filter(Boolean).join(' / ') +
-      (!payload.isReturnSlip ? ` (${item.priceTier === 'wholesale' ? 'WS' : 'RT'})` : '');
-    if (meta.trim()) {
-      const drawY = y + smallLineH - 5;
-      ops.push((ctx) => {
-        ctx.font = `500 ${smallFont - 2}px sans-serif`;
-        ctx.fillStyle = '#000000';
-        ctx.textAlign = 'left';
-        ctx.fillText(meta, padX, drawY);
-      });
-      y += smallLineH - 2;
-    }
-
-    addLeftRight(
-      `${item.qty} x ${formatAmount(payload.currencySymbol, item.unitPrice)}`,
-      (payload.isReturnSlip ? '-' : '') + formatAmount(payload.currencySymbol, item.lineTotal),
-      monoBold,
-      smallLineH + 4
-    );
-  }
-
-  addDashedRule();
-
-  // Totals
-  if (!payload.isReturnSlip) {
-    addLeftRight('Sub Total', formatAmount(payload.currencySymbol, payload.subTotal), monoNormal, smallLineH);
-  }
-  if (payload.discount > 0) {
-    addLeftRight(
-      'Discount',
-      '-' + formatAmount(payload.currencySymbol, payload.discount),
-      monoNormal,
-      smallLineH
-    );
-  }
-  if (payload.labour > 0) {
-    addLeftRight(
-      'Labour / Delivery',
-      formatAmount(payload.currencySymbol, payload.labour),
-      monoNormal,
-      smallLineH
-    );
-  }
-  if (payload.tax > 0) {
-    addLeftRight('Tax', formatAmount(payload.currencySymbol, payload.tax), monoNormal, smallLineH);
-  }
-
-  addDashedRule(true);
-  addLeftRight(
-    payload.isReturnSlip ? 'TOTAL REFUND' : 'GRAND TOTAL',
-    (payload.isReturnSlip ? '-' : '') + formatAmount(payload.currencySymbol, payload.grandTotal),
-    `700 ${baseFont + 3}px monospace`,
-    lineH + 6
-  );
-  addDashedRule(true);
-
-  if (!payload.isReturnSlip) {
-    addLeftRight(
-      `Paid (${String(payload.paymentMethod).toUpperCase()})`,
-      formatAmount(payload.currencySymbol, payload.paidAmount),
-      monoNormal,
-      smallLineH
-    );
-  }
-  if (payload.creditAmount > 0) {
-    addLeftRight(
-      'Credit Due',
-      formatAmount(payload.currencySymbol, payload.creditAmount),
-      monoBold,
-      smallLineH
-    );
-  }
-
-  addDashedRule();
-
-  if (payload.receiptFooter) {
-    addCentered(payload.receiptFooter, `500 ${smallFont - 1}px sans-serif`, smallLineH);
-  }
-  addCentered(`${payload.storeName || 'VelVora'} POS`, `600 ${smallFont - 2}px monospace`, smallLineH);
-
-  y += is58 ? 22 : 28;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = Math.ceil(y);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas context unavailable.');
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  for (const op of ops) {
-    op(ctx);
-  }
-
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) reject(new Error('Could not generate thermal receipt image.'));
-        else resolve(blob);
-      },
-      'image/png',
-      1.0
-    );
-  });
-}
-
-export async function shareOrDownloadReceiptImage(
-  payload: ReceiptPayload,
-  paperWidth: PaperWidth
-): Promise<string> {
-  const blob = await renderThermalReceiptPngBlob(payload, paperWidth);
-  const safeNum = toPrinterAscii(payload.billNumber || 'receipt').replace(/[^A-Za-z0-9_-]/g, '_');
-  const filename = `VelVora-${safeNum}-${paperWidth}.png`;
-  const file = new File([blob], filename, { type: 'image/png' });
-
-  if (
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function' &&
-    typeof navigator.canShare === 'function' &&
-    navigator.canShare({ files: [file] })
-  ) {
-    try {
-      await navigator.share({
-        files: [file],
-        title: `${payload.storeName} Receipt ${payload.billNumber}`,
-        text: `${payload.storeName} — Bill ${payload.billNumber}`,
-      });
-      return 'Opened Share Sheet — select your Bluetooth printer app or WhatsApp.';
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        return 'Share cancelled.';
-      }
-      throw err;
-    }
-  }
-
-  // Clean fallback download for desktop browsers without Web Share file support
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return `Downloaded ${paperWidth} thermal receipt image (${filename}).`;
-}
-
-// ============================================================================
-// UNIFIED PRINT DISPATCHER
-// ============================================================================
-export async function dispatchThermalPrint(
-  payload: ReceiptPayload,
-  paperWidth: PaperWidth,
-  modeOverride?: DevicePrintMode
-): Promise<PrintDispatchResult> {
-  const config = loadDevicePrinterConfig();
-  const mode = modeOverride ?? config.mode;
-
-  if (mode === 'rawbt') {
-    const message = await printViaRawBT(payload, paperWidth, config);
-    return { method: 'rawbt', message };
-  }
-
-  if (mode === 'bluetooth') {
-    const message = await printViaBluetooth(payload, paperWidth, config);
-    return { method: 'bluetooth', message };
-  }
-
-  if (mode === 'share-image') {
-    const message = await shareOrDownloadReceiptImage(payload, paperWidth);
-    return { method: 'share-image', message };
-  }
-
-  return {
-    method: 'browser',
-    message: 'Opening system print dialog...',
-    usedBrowserPrint: true,
-  };
+  return `Printed ${paperWidth} receipt with logo on ${bleState.deviceName || 'Bluetooth Thermal Printer'}.`;
 }

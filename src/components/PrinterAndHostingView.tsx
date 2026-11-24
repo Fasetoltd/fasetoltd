@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Bluetooth,
   BluetoothConnected,
   BluetoothOff,
@@ -9,33 +10,72 @@ import {
   Download,
   KeyRound,
   Printer,
+  Radio,
   RefreshCw,
   Save,
   ScanBarcode,
-  Share2,
-  Smartphone,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest, downloadBridgeScriptFile } from '../lib/api.ts';
 import {
   connectBluetoothPrinter,
   detectPlatformCapabilities,
   disconnectBluetoothPrinter,
-  dispatchThermalPrint,
+  forgetSavedBluetoothPrinter,
   getBluetoothPrinterState,
   loadDevicePrinterConfig,
+  printViaBluetooth,
   resolveEffectivePaperWidth,
+  restoreSavedBluetoothPrinter,
+  runBluetoothDiagnostics,
   saveDevicePrinterConfig,
   subscribeBluetoothPrinterState,
   subscribeDevicePrinterConfig,
 } from '../lib/thermalPrinter.ts';
 import type {
+  BluetoothConnectionStatus,
   BluetoothPrinterState,
-  DevicePrintMode,
   DevicePrinterConfig,
-  RawBtTransport,
 } from '../lib/thermalPrinter.ts';
 import { ThermalReceipt } from './ThermalReceipt.tsx';
 import type { PaperWidth, PrintJob, StoreSettings } from '../types/pos.ts';
+
+function formatConnectionStatusLabel(status: BluetoothConnectionStatus): string {
+  switch (status) {
+    case 'connected':
+      return 'Connected (GATT Active)';
+    case 'connecting':
+      return 'Connecting...';
+    case 'reconnecting':
+      return 'Reconnecting...';
+    case 'saved-standby':
+      return 'Saved — Standby';
+    case 'disconnected':
+      return 'Disconnected';
+    default:
+      return 'Not Paired';
+  }
+}
+
+function getRssiSignalMeta(rssi: number | null): {
+  label: string;
+  bars: number;
+  toneClass: string;
+} {
+  if (rssi === null) {
+    return { label: 'No Signal Sample', bars: 0, toneClass: 'text-[#6E5A56]' };
+  }
+  if (rssi >= -60) {
+    return { label: 'Excellent', bars: 4, toneClass: 'text-[#2E7D5B]' };
+  }
+  if (rssi >= -75) {
+    return { label: 'Good', bars: 3, toneClass: 'text-[#2E7D5B]' };
+  }
+  if (rssi >= -85) {
+    return { label: 'Fair', bars: 2, toneClass: 'text-[#B45309]' };
+  }
+  return { label: 'Weak', bars: 1, toneClass: 'text-[#B91C1C]' };
+}
 
 interface PrinterAndHostingViewProps {
   settings: StoreSettings;
@@ -79,7 +119,7 @@ export function PrinterAndHostingView({
   );
   const [sendingTest, setSendingTest] = useState(false);
 
-  // Per-device Bluetooth / RawBT / iOS printer state
+  // Per-device Bluetooth thermal printer state
   const platform = useMemo(() => detectPlatformCapabilities(), []);
   const [deviceConfig, setDeviceConfig] = useState<DevicePrinterConfig>(() =>
     loadDevicePrinterConfig()
@@ -87,11 +127,16 @@ export function PrinterAndHostingView({
   const [bleState, setBleState] = useState<BluetoothPrinterState>(() =>
     getBluetoothPrinterState()
   );
-  const [deviceTestBusy, setDeviceTestBusy] = useState<DevicePrintMode | null>(null);
+  const [bleTestBusy, setBleTestBusy] = useState(false);
+  const [diagBusy, setDiagBusy] = useState(false);
 
   useEffect(() => {
     const unsubCfg = subscribeDevicePrinterConfig(setDeviceConfig);
     const unsubBle = subscribeBluetoothPrinterState(setBleState);
+    // Attempt silent auto-reconnect to previously paired printer on mount
+    if (!getBluetoothPrinterState().connected) {
+      void restoreSavedBluetoothPrinter({ silent: true });
+    }
     return () => {
       unsubCfg();
       unsubBle();
@@ -108,11 +153,13 @@ export function PrinterAndHostingView({
     }
   }
 
-  async function handleConnectBle() {
+  async function handleConnectBle(forcePicker = false) {
     try {
-      const state = await connectBluetoothPrinter();
-      updateDeviceConfig({ mode: 'bluetooth' });
-      onNotify(`Connected to ${state.deviceName || 'Bluetooth Thermal Printer'}.`, 'success');
+      const state = await connectBluetoothPrinter({ forcePicker });
+      onNotify(
+        `Connected & saved ${state.deviceName || 'Bluetooth Thermal Printer'} — will auto-reconnect next time.`,
+        'success'
+      );
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Could not connect to Bluetooth printer.',
@@ -121,8 +168,27 @@ export function PrinterAndHostingView({
     }
   }
 
-  async function handleDeviceTestPrint(mode: DevicePrintMode) {
-    setDeviceTestBusy(mode);
+  async function handleRunDiagnostics() {
+    setDiagBusy(true);
+    try {
+      const state = await runBluetoothDiagnostics();
+      if (state.connected) {
+        onNotify(
+          `Printer responding (${state.gattLatencyMs ?? 0} ms${state.rssi !== null ? ` · ${state.rssi} dBm` : ''}).`,
+          'success'
+        );
+      } else {
+        onNotify('No active paired Bluetooth printer detected. Tap Connect Bluetooth Printer.', 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Diagnostic check failed.', 'error');
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+
+  async function handleBluetoothTestPrint() {
+    setBleTestBusy(true);
     try {
       const testPayload = {
         ...samplePayload,
@@ -131,27 +197,12 @@ export function PrinterAndHostingView({
         customerName: 'Bluetooth Printer Test',
       };
       const effectiveWidth = resolveEffectivePaperWidth(previewWidth, deviceConfig);
-      if (mode === 'browser') {
-        onBrowserPrintJob({
-          id: 0,
-          billId: null,
-          billNumber: testPayload.billNumber,
-          paperWidth: effectiveWidth,
-          status: 'pending',
-          payload: testPayload,
-          requestedBy: 'Test',
-          errorMessage: null,
-          createdAt: testPayload.createdAt,
-          printedAt: null,
-        });
-        return;
-      }
-      const res = await dispatchThermalPrint(testPayload, effectiveWidth, mode);
-      onNotify(res.message, 'success');
+      const message = await printViaBluetooth(testPayload, effectiveWidth, deviceConfig);
+      onNotify(message, 'success');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Thermal test print failed.', 'error');
+      onNotify(err instanceof Error ? err.message : 'Bluetooth test print failed.', 'error');
     } finally {
-      setDeviceTestBusy(null);
+      setBleTestBusy(false);
     }
   }
 
@@ -288,335 +339,121 @@ cloudflared tunnel --url http://localhost:3000`;
 
   return (
     <div className="space-y-6">
-      {/* SECTION 0: Mobile & Bluetooth Thermal Printer (Android RawBT, Direct BLE & iOS) */}
+      {/* SECTION 0: Direct Bluetooth Thermal Printer (With Official VelVora Logo) */}
       <section className="bg-white border border-[#E9DFD9] rounded-xl overflow-hidden">
         <div className="p-5 border-b border-[#E9DFD9] flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#F8EFF1] text-[#6B1E33] flex items-center justify-center shrink-0">
-              <Bluetooth className="w-5 h-5" />
+              {bleState.connected ? (
+                <BluetoothConnected className="w-5 h-5 text-[#2E7D5B]" />
+              ) : (
+                <Bluetooth className="w-5 h-5" />
+              )}
             </div>
             <div>
               <h2 className="font-display text-2xl font-semibold text-[#2B1D1B] leading-tight">
-                Bluetooth &amp; Mobile Thermal Printer (This Device)
+                Bluetooth Thermal Printer
               </h2>
               <p className="text-xs text-[#6E5A56] mt-0.5">
-                Choose how receipts print from this phone, tablet, or computer. Saved automatically on this device.
+                Connect your 58mm or 80mm Bluetooth thermal printer directly to print customer receipts with the official VelVora logo.
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-mono text-[11px] text-[#6E5A56] px-2.5 py-1.5 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9]">
-              Active Mode:{' '}
-              <strong className="text-[#6B1E33]">
-                {deviceConfig.mode === 'rawbt'
-                  ? 'RawBT (Android)'
-                  : deviceConfig.mode === 'bluetooth'
-                    ? bleState.connected
-                      ? `BLE (${bleState.deviceName})`
-                      : 'Bluetooth BLE'
-                    : deviceConfig.mode === 'share-image'
-                      ? 'Share to Printer App'
-                      : 'Browser Print'}
-              </strong>
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {bleState.connected ? (
+              <>
+                <span className="font-mono text-xs text-[#2E7D5B] font-semibold px-2.5 py-1.5 rounded-lg bg-[#ECFDF5] border border-[#A7F3D0]">
+                  Connected: {bleState.deviceName}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    disconnectBluetoothPrinter();
+                    onNotify('Bluetooth printer disconnected (still saved for quick reconnect).', 'success');
+                  }}
+                  className="h-9 px-3 rounded-lg border border-[#E9DFD9] bg-white text-[#6E5A56] hover:text-[#2B1D1B] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <BluetoothOff className="w-3.5 h-3.5" />
+                  <span>Disconnect</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={bleState.connecting}
+                onClick={() => void handleConnectBle(false)}
+                className="h-9 px-3.5 rounded-lg border border-[#6B1E33] bg-white hover:bg-[#F8EFF1] text-[#6B1E33] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                <Bluetooth className="w-3.5 h-3.5" />
+                <span>
+                  {bleState.connecting
+                    ? 'Connecting...'
+                    : bleState.savedDeviceName
+                      ? `Reconnect ${bleState.savedDeviceName}`
+                      : 'Connect Bluetooth Printer'}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={bleTestBusy || !bleState.supported}
+              onClick={() => void handleBluetoothTestPrint()}
+              className="h-9 px-3.5 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{bleTestBusy ? 'Printing...' : 'Test Print Bluetooth'}</span>
+            </button>
           </div>
         </div>
 
-        <div className="p-5 space-y-5">
-          {/* 4 Print Mode Selector Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            {/* MODE 1: RawBT App (Android Bluetooth) */}
-            <div
-              className={`rounded-xl border p-4 transition-colors ${
-                deviceConfig.mode === 'rawbt'
-                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
-                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateDeviceConfig({ mode: 'rawbt' });
-                    onNotify('This device will now print directly to RawBT Bluetooth printer.', 'success');
-                  }}
-                  className="text-left flex-1 cursor-pointer"
-                >
-                  <div className="flex items-center gap-2">
-                    <Smartphone className="w-4 h-4 text-[#6B1E33] shrink-0" />
-                    <span className="text-sm font-semibold text-[#2B1D1B]">
-                      RawBT App (Android Bluetooth)
-                    </span>
-                    {platform.isAndroid && (
-                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wide text-[#6B1E33]">
-                        Recommended
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
-                    Sends raw ESC/POS commands directly to your installed RawBT app so your already-paired Classic or BLE Bluetooth printer prints receipts in 1 tap.
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateDeviceConfig({ mode: 'rawbt' })}
-                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
-                    deviceConfig.mode === 'rawbt'
-                      ? 'bg-[#6B1E33] text-white'
-                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
-                  }`}
-                >
-                  {deviceConfig.mode === 'rawbt' ? 'Active' : 'Use RawBT'}
-                </button>
-              </div>
-
-              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex flex-wrap items-center justify-between gap-2">
-                <label className="flex items-center gap-2 text-xs text-[#6E5A56]">
-                  <span>Delivery:</span>
-                  <select
-                    value={deviceConfig.rawBtTransport}
-                    onChange={(e) =>
-                      updateDeviceConfig({
-                        rawBtTransport: e.target.value as RawBtTransport,
-                      })
-                    }
-                    className="h-8 px-2 rounded-md border border-[#E9DFD9] bg-white text-xs text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33]"
-                  >
-                    <option value="intent">Android Intent (Chrome / PWA)</option>
-                    <option value="scheme">Direct rawbt: Link (Firefox / Samsung)</option>
-                    <option value="websocket">RawBT WebSocket (localhost:40213)</option>
-                  </select>
-                </label>
-
-                <button
-                  type="button"
-                  disabled={deviceTestBusy === 'rawbt'}
-                  onClick={() => {
-                    updateDeviceConfig({ mode: 'rawbt' });
-                    void handleDeviceTestPrint('rawbt');
-                  }}
-                  className="h-8 px-3 rounded-md bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>{deviceTestBusy === 'rawbt' ? 'Sending...' : 'Test Print RawBT'}</span>
-                </button>
-              </div>
+        <div className="p-5 space-y-4">
+          {!bleState.supported && (
+            <div className="p-3.5 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#92400E] leading-relaxed">
+              {platform.isIOS
+                ? 'Apple Safari on iPhone/iPad does not expose Web Bluetooth. Open VelVora POS in the free Bluefy — Web BLE Browser app (App Store) to connect and print directly to your Bluetooth thermal printer.'
+                : 'Web Bluetooth requires Chrome or Edge. Open VelVora POS in Chrome/Edge to pair and print directly to your Bluetooth thermal printer.'}
             </div>
+          )}
 
-            {/* MODE 2: Direct Bluetooth (Web BLE) */}
-            <div
-              className={`rounded-xl border p-4 transition-colors ${
-                deviceConfig.mode === 'bluetooth'
-                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
-                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => updateDeviceConfig({ mode: 'bluetooth' })}
-                  className="text-left flex-1 cursor-pointer"
-                >
-                  <div className="flex items-center gap-2">
-                    {bleState.connected ? (
-                      <BluetoothConnected className="w-4 h-4 text-[#2E7D5B] shrink-0" />
-                    ) : (
-                      <Bluetooth className="w-4 h-4 text-[#6B1E33] shrink-0" />
-                    )}
-                    <span className="text-sm font-semibold text-[#2B1D1B]">
-                      Direct Bluetooth (Web BLE)
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
-                    Pair BLE 58mm/80mm thermal printers directly in Chrome/Edge (Android &amp; Desktop) or in the free <strong>Bluefy</strong> browser on iPhone/iPad — no RawBT needed.
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateDeviceConfig({ mode: 'bluetooth' })}
-                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
-                    deviceConfig.mode === 'bluetooth'
-                      ? 'bg-[#6B1E33] text-white'
-                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
-                  }`}
-                >
-                  {deviceConfig.mode === 'bluetooth' ? 'Active' : 'Use BLE'}
-                </button>
-              </div>
-
-              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex flex-wrap items-center justify-between gap-2">
-                {bleState.connected ? (
-                  <div className="flex items-center gap-2 text-xs text-[#2E7D5B] font-semibold">
-                    <span>Connected: {bleState.deviceName}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        disconnectBluetoothPrinter();
-                        onNotify('Bluetooth printer disconnected.', 'success');
-                      }}
-                      className="h-7 px-2 rounded border border-[#E9DFD9] bg-white text-[#6E5A56] hover:text-[#B91C1C] font-medium inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <BluetoothOff className="w-3 h-3" />
-                      <span>Disconnect</span>
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={bleState.connecting}
-                    onClick={() => void handleConnectBle()}
-                    className="h-8 px-3 rounded-md border border-[#6B1E33] bg-white hover:bg-[#F8EFF1] text-[#6B1E33] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-                  >
-                    <Bluetooth className="w-3.5 h-3.5" />
-                    <span>
-                      {bleState.connecting ? 'Searching...' : 'Connect Bluetooth Printer'}
-                    </span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={deviceTestBusy === 'bluetooth' || !bleState.supported}
-                  onClick={() => {
-                    updateDeviceConfig({ mode: 'bluetooth' });
-                    void handleDeviceTestPrint('bluetooth');
-                  }}
-                  className="h-8 px-3 rounded-md bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>{deviceTestBusy === 'bluetooth' ? 'Printing...' : 'Test Print BLE'}</span>
-                </button>
-              </div>
-
-              {!bleState.supported && (
-                <div className="mt-2 text-[11px] text-[#B45309] leading-relaxed">
-                  {platform.isIOS
-                    ? 'iOS Safari does not expose Web Bluetooth. Use "Share to Printer App" on Safari, or open VelVora POS inside Bluefy — Web BLE Browser (free on App Store) for direct BLE.'
-                    : 'This browser does not expose Web Bluetooth. Use Chrome/Edge or select RawBT mode on Android.'}
+          {/* Saved Paired Printer Strip (No need to pair again once saved) */}
+          {(bleState.savedDeviceName || bleState.savedDeviceId) && (
+            <div className="p-3.5 rounded-xl bg-[#F8EFF1]/70 border border-[#E9DFD9] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+              <div className="min-w-0">
+                <div className="font-semibold text-[#2B1D1B] flex items-center gap-2">
+                  <span>Saved Paired Printer:</span>
+                  <span className="font-mono text-[#6B1E33] truncate">
+                    {bleState.savedDeviceName || 'Bluetooth Thermal Printer'}
+                  </span>
                 </div>
-              )}
-            </div>
-
-            {/* MODE 3: iOS & Mobile Share to Printer App (Thermal PNG) */}
-            <div
-              className={`rounded-xl border p-4 transition-colors ${
-                deviceConfig.mode === 'share-image'
-                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
-                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-2">
+                <div className="text-[11px] text-[#6E5A56] mt-0.5">
+                  Saved on this device — VelVora POS automatically reconnects without asking you to pair again.
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={bleState.connecting}
+                  onClick={() => void handleConnectBle(true)}
+                  className="h-8 px-2.5 rounded-lg border border-[#E9DFD9] bg-white hover:bg-[#FAF7F4] text-[#2B1D1B] font-semibold cursor-pointer"
+                >
+                  Change Printer
+                </button>
                 <button
                   type="button"
                   onClick={() => {
-                    updateDeviceConfig({ mode: 'share-image' });
-                    onNotify('This device will now share crisp thermal receipt images to your printer app.', 'success');
+                    forgetSavedBluetoothPrinter();
+                    onNotify('Saved Bluetooth printer removed.', 'success');
                   }}
-                  className="text-left flex-1 cursor-pointer"
+                  className="h-8 px-2.5 rounded-lg border border-[#E9DFD9] bg-white hover:bg-[#FEF2F2] text-[#B91C1C] font-semibold inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <div className="flex items-center gap-2">
-                    <Share2 className="w-4 h-4 text-[#6B1E33] shrink-0" />
-                    <span className="text-sm font-semibold text-[#2B1D1B]">
-                      Share to Printer App (iOS Safari / Android)
-                    </span>
-                    {platform.isIOS && (
-                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wide text-[#6B1E33]">
-                        Best for iOS Safari
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
-                    Generates a crisp 58mm (384px) or 80mm (576px) thermal PNG receipt and opens your phone&apos;s Share Sheet — tap your Bluetooth thermal printer app (or WhatsApp) to print.
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateDeviceConfig({ mode: 'share-image' })}
-                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
-                    deviceConfig.mode === 'share-image'
-                      ? 'bg-[#6B1E33] text-white'
-                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
-                  }`}
-                >
-                  {deviceConfig.mode === 'share-image' ? 'Active' : 'Use Share'}
-                </button>
-              </div>
-
-              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex items-center justify-between gap-2">
-                <span className="text-[11px] text-[#6E5A56]">
-                  Works with iPhone/iPad printer apps, RawBT Share, &amp; WhatsApp
-                </span>
-                <button
-                  type="button"
-                  disabled={deviceTestBusy === 'share-image'}
-                  onClick={() => {
-                    updateDeviceConfig({ mode: 'share-image' });
-                    void handleDeviceTestPrint('share-image');
-                  }}
-                  className="h-8 px-3 rounded-md bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 shrink-0 cursor-pointer"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>{deviceTestBusy === 'share-image' ? 'Building...' : 'Test Share'}</span>
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Forget</span>
                 </button>
               </div>
             </div>
-
-            {/* MODE 4: System / Browser Print */}
-            <div
-              className={`rounded-xl border p-4 transition-colors ${
-                deviceConfig.mode === 'browser'
-                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
-                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => updateDeviceConfig({ mode: 'browser' })}
-                  className="text-left flex-1 cursor-pointer"
-                >
-                  <div className="flex items-center gap-2">
-                    <Printer className="w-4 h-4 text-[#6B1E33] shrink-0" />
-                    <span className="text-sm font-semibold text-[#2B1D1B]">
-                      Browser / System Print
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
-                    Uses your computer or phone&apos;s standard print dialog for USB thermal printers, AirPrint Wi-Fi printers, or Android Print Services.
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateDeviceConfig({ mode: 'browser' })}
-                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
-                    deviceConfig.mode === 'browser'
-                      ? 'bg-[#6B1E33] text-white'
-                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
-                  }`}
-                >
-                  {deviceConfig.mode === 'browser' ? 'Active' : 'Use Browser'}
-                </button>
-              </div>
-
-              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex items-center justify-between gap-2">
-                <span className="text-[11px] text-[#6E5A56]">
-                  Best for Desktop USB / LAN / AirPrint
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateDeviceConfig({ mode: 'browser' });
-                    void handleDeviceTestPrint('browser');
-                  }}
-                  className="h-8 px-3 rounded-md border border-[#E9DFD9] bg-white hover:bg-[#FAF7F4] text-[#2B1D1B] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Test System Print</span>
-                </button>
-              </div>
-            </div>
-          </div>
+          )}
 
           {/* Thermal Paper Width & Cut Controls (Device-Local) */}
           <div className="p-4 rounded-xl bg-[#FAF7F4] border border-[#E9DFD9] grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
@@ -662,7 +499,7 @@ cloudflared tunnel --url http://localhost:3000`;
             <div className="flex items-center justify-between md:justify-end gap-3 pt-2 md:pt-4">
               <div className="text-xs">
                 <div className="font-semibold text-[#2B1D1B]">Auto-Cut Command</div>
-                <div className="text-[11px] text-[#6E5A56]">Turn OFF for mini cutters without blade</div>
+                <div className="text-[11px] text-[#6E5A56]">Turn OFF for printers without cutter blade</div>
               </div>
               <button
                 type="button"
@@ -680,30 +517,198 @@ cloudflared tunnel --url http://localhost:3000`;
             </div>
           </div>
 
-          {/* Quick Platform Setup Checklist (Android RawBT vs iOS) */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
-            <div className="p-3.5 rounded-xl border border-[#E9DFD9] bg-white">
-              <div className="font-semibold text-[#6B1E33]">
-                Android Setup (with RawBT — Ready in 10 Seconds)
-              </div>
-              <ol className="mt-1.5 space-y-1 text-[#6E5A56] list-decimal list-inside leading-relaxed">
-                <li>Keep your Bluetooth thermal printer connected in the <strong>RawBT</strong> app.</li>
-                <li>Select <strong>RawBT App (Android Bluetooth)</strong> above (or right inside any Bill Receipt popup).</li>
-                <li>Tap <strong>Test Print RawBT</strong> — Chrome/PWA hands the ESC/POS receipt straight to RawBT and prints immediately.</li>
-                <li>If using a 58mm portable printer, set <strong>This Device Paper Width</strong> to <strong>58mm</strong>.</li>
-              </ol>
-            </div>
+          {/* Bluetooth Signal Strength (Raw RSSI) & Connection Diagnostics */}
+          {(() => {
+            const rssiMeta = getRssiSignalMeta(bleState.rssi);
+            const statusTone =
+              bleState.status === 'connected'
+                ? 'text-[#2E7D5B]'
+                : bleState.status === 'connecting' || bleState.status === 'reconnecting'
+                  ? 'text-[#B45309]'
+                  : 'text-[#6E5A56]';
+            const statusDot =
+              bleState.status === 'connected'
+                ? 'bg-[#2E7D5B]'
+                : bleState.status === 'connecting' || bleState.status === 'reconnecting'
+                  ? 'bg-[#D97706] animate-pulse'
+                  : 'bg-[#A89690]';
 
-            <div className="p-3.5 rounded-xl border border-[#E9DFD9] bg-white">
-              <div className="font-semibold text-[#6B1E33]">
-                iOS Setup (iPhone &amp; iPad Bluetooth Thermal Printer)
+            return (
+              <div className="rounded-xl border border-[#E9DFD9] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#E9DFD9] bg-[#FAF7F4]/70 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-[#6B1E33]" />
+                    <h3 className="text-sm font-semibold text-[#2B1D1B]">
+                      Bluetooth Signal &amp; Connection Diagnostics
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={diagBusy || !bleState.supported}
+                    onClick={() => void handleRunDiagnostics()}
+                    className="h-8 px-3 rounded-lg border border-[#E9DFD9] bg-white hover:bg-[#FAF7F4] text-xs font-semibold text-[#2B1D1B] inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-[#6B1E33] ${diagBusy ? 'animate-spin' : ''}`} />
+                    <span>{diagBusy ? 'Checking...' : 'Ping & Refresh Signal'}</span>
+                  </button>
+                </div>
+
+                <div className="p-4 space-y-4">
+                  {/* Top 3 Primary Diagnostic Readouts */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {/* 1. Connection Status */}
+                    <div className="p-3 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9]">
+                      <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#6E5A56]">
+                        Connection Status
+                      </div>
+                      <div className={`mt-1.5 flex items-center gap-2 text-sm font-semibold ${statusTone}`}>
+                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusDot}`} />
+                        <span>{formatConnectionStatusLabel(bleState.status)}</span>
+                      </div>
+                      <div className="mt-1 text-[11px] font-mono text-[#6E5A56] truncate">
+                        {bleState.deviceName || bleState.savedDeviceName || 'No printer paired'}
+                      </div>
+                    </div>
+
+                    {/* 2. Raw Bluetooth Signal Strength (RSSI dBm) */}
+                    <div className="p-3 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[#6E5A56]">
+                          Raw Signal (RSSI)
+                        </span>
+                        <div className="flex items-end gap-0.5 h-3.5" aria-hidden="true">
+                          {[1, 2, 3, 4].map((level) => (
+                            <span
+                              key={level}
+                              style={{ height: `${level * 25}%` }}
+                              className={`w-1 rounded-[1px] ${
+                                level <= rssiMeta.bars ? 'bg-[#6B1E33]' : 'bg-[#E9DFD9]'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                      <div className={`mt-1.5 font-mono tabular-nums text-lg font-bold leading-none ${rssiMeta.toneClass}`}>
+                        {bleState.rssi !== null ? `${bleState.rssi} dBm` : 'N/A'}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#6E5A56] flex items-center justify-between gap-2">
+                        <span>{rssiMeta.label}</span>
+                        {bleState.txPower !== null && (
+                          <span className="font-mono">TX {bleState.txPower} dBm</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 3. GATT Link Latency & Auto-Reconnect */}
+                    <div className="p-3 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9]">
+                      <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#6E5A56]">
+                        GATT Link Latency
+                      </div>
+                      <div className="mt-1.5 font-mono tabular-nums text-lg font-bold leading-none text-[#2B1D1B]">
+                        {bleState.gattLatencyMs !== null ? `${bleState.gattLatencyMs} ms` : '—'}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#6E5A56]">
+                        Auto-Reconnect:{' '}
+                        <strong className="text-[#2B1D1B]">
+                          {bleState.getDevicesSupported ? 'Persistent' : 'Session'}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Raw RSSI History Strip (when advertisement samples are received) */}
+                  {bleState.rssiHistory.length > 0 && (
+                    <div className="px-3 py-2 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#6E5A56]">
+                        <Radio className="w-3.5 h-3.5 text-[#6B1E33]" />
+                        <span>Recent Raw RSSI Samples:</span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums text-[#2B1D1B]">
+                        {bleState.rssiHistory.slice(-8).map((val, idx) => (
+                          <span
+                            key={`${idx}-${val}`}
+                            className="px-1.5 py-0.5 rounded bg-white border border-[#E9DFD9]"
+                          >
+                            {val} dBm
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Detailed Hardware / GATT Troubleshooting Fields */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2 text-xs pt-1 border-t border-[#E9DFD9]">
+                    <div className="flex items-center justify-between gap-2 py-1 border-b border-[#E9DFD9]/60">
+                      <span className="text-[#6E5A56]">Device ID</span>
+                      <span className="font-mono text-[11px] text-[#2B1D1B] truncate max-w-[210px]">
+                        {bleState.deviceId || bleState.savedDeviceId || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 py-1 border-b border-[#E9DFD9]/60">
+                      <span className="text-[#6E5A56]">Write Mode &amp; MTU Chunk</span>
+                      <span className="font-mono text-[11px] text-[#2B1D1B]">
+                        {bleState.writeMode
+                          ? `${bleState.writeMode} · ${bleState.bleChunkSize} B`
+                          : `${bleState.bleChunkSize} B`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 py-1 border-b border-[#E9DFD9]/60">
+                      <span className="text-[#6E5A56]">GATT Service UUID</span>
+                      <span className="font-mono text-[11px] text-[#2B1D1B] truncate max-w-[210px]">
+                        {bleState.serviceUuid || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 py-1 border-b border-[#E9DFD9]/60">
+                      <span className="text-[#6E5A56]">Write Characteristic UUID</span>
+                      <span className="font-mono text-[11px] text-[#2B1D1B] truncate max-w-[210px]">
+                        {bleState.characteristicUuid || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 py-1">
+                      <span className="text-[#6E5A56]">Last Connected</span>
+                      <span className="font-mono text-[11px] text-[#2B1D1B]">
+                        {bleState.lastConnectedAt
+                          ? new Date(bleState.lastConnectedAt).toLocaleString([], {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 py-1">
+                      <span className="text-[#6E5A56]">Last Signal / Ping</span>
+                      <span className="font-mono text-[11px] text-[#2B1D1B]">
+                        {bleState.rssiUpdatedAt || bleState.lastPingAt
+                          ? new Date(
+                              bleState.rssiUpdatedAt || bleState.lastPingAt || ''
+                            ).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {bleState.rssi === null && bleState.connected && (
+                    <div className="text-[11px] text-[#6E5A56] leading-relaxed">
+                      Raw RSSI (dBm) is reported via BLE advertisements (<code className="font-mono">watchAdvertisements</code>). Many thermal printers pause broadcasting advertisements while a GATT link is active — use <strong>GATT Link Latency</strong> above to verify real-time connection health, or tap <strong>Ping &amp; Refresh Signal</strong>.
+                    </div>
+                  )}
+
+                  {bleState.lastError && (
+                    <div className="p-2.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C]">
+                      <strong>Last Error:</strong> {bleState.lastError}
+                    </div>
+                  )}
+                </div>
               </div>
-              <ol className="mt-1.5 space-y-1 text-[#6E5A56] list-decimal list-inside leading-relaxed">
-                <li><strong>Option A (Safari / Home Screen App):</strong> Select <strong>Share to Printer App</strong>, tap Print, and pick your iOS Bluetooth thermal printer app (e.g. Bluetooth Print, Thermal Printer, Rongta, Xprinter, Munbyn) from the Share Sheet.</li>
-                <li><strong>Option B (1-Tap Direct Bluetooth on iOS):</strong> Open VelVora POS inside the free <strong>Bluefy — Web BLE Browser</strong> (App Store), then tap <strong>Connect Bluetooth Printer</strong> above.</li>
-              </ol>
-            </div>
-          </div>
+            );
+          })()}
         </div>
       </section>
 
