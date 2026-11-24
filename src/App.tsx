@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  Bluetooth,
+  BluetoothConnected,
   Clock,
   History,
   LogOut,
@@ -8,8 +10,10 @@ import {
   Package,
   Printer,
   RotateCcw,
+  Share2,
   ShieldCheck,
   ShoppingBag,
+  Smartphone,
   UserCog,
   Users,
   X,
@@ -30,6 +34,21 @@ import {
   subscribeWorkspaceCache,
   syncOfflineQueue,
 } from './lib/offlineSync.ts';
+import {
+  detectPlatformCapabilities,
+  dispatchThermalPrint,
+  getBluetoothPrinterState,
+  loadDevicePrinterConfig,
+  resolveEffectivePaperWidth,
+  saveDevicePrinterConfig,
+  subscribeBluetoothPrinterState,
+  subscribeDevicePrinterConfig,
+} from './lib/thermalPrinter.ts';
+import type {
+  BluetoothPrinterState,
+  DevicePrintMode,
+  DevicePrinterConfig,
+} from './lib/thermalPrinter.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { NewBillView } from './components/NewBillView.tsx';
@@ -135,7 +154,7 @@ export default function App() {
   const [resumedHoldBill, setResumedHoldBill] = useState<Bill | null>(null);
   const [returnQuerySeed, setReturnQuerySeed] = useState('');
 
-  // Receipt Modal & Thermal Browser Print State
+  // Receipt Modal & Multi-Mode Thermal Print State (RawBT, BLE Bluetooth, iOS Share, Browser)
   const [receiptModal, setReceiptModal] = useState<{
     payload: ReceiptPayload;
     paperWidth: PaperWidth;
@@ -146,6 +165,25 @@ export default function App() {
   const [counterAutoPrint, setCounterAutoPrint] = useState(false);
   const counterAutoPrintRef = useRef(false);
   counterAutoPrintRef.current = counterAutoPrint;
+
+  const platformCaps = useMemo(() => detectPlatformCapabilities(), []);
+  const [devicePrinterConfig, setDevicePrinterConfig] = useState<DevicePrinterConfig>(() =>
+    loadDevicePrinterConfig()
+  );
+  const devicePrinterConfigRef = useRef(devicePrinterConfig);
+  devicePrinterConfigRef.current = devicePrinterConfig;
+  const [blePrinterState, setBlePrinterState] = useState<BluetoothPrinterState>(() =>
+    getBluetoothPrinterState()
+  );
+
+  useEffect(() => {
+    const unsubCfg = subscribeDevicePrinterConfig(setDevicePrinterConfig);
+    const unsubBle = subscribeBluetoothPrinterState(setBlePrinterState);
+    return () => {
+      unsubCfg();
+      unsubBle();
+    };
+  }, []);
 
   // Toast Notifications
   const [toast, setToast] = useState<{ msg: string; tone: 'success' | 'error' } | null>(null);
@@ -286,9 +324,30 @@ export default function App() {
   const triggerBrowserPrint = useCallback(
     (payload: ReceiptPayload, paperWidth: PaperWidth, billId: number | null) => {
       if (printingRef.current) return;
+      const cfg = devicePrinterConfigRef.current;
+      const effectiveWidth = resolveEffectivePaperWidth(paperWidth, cfg);
+
+      // If this device is configured for RawBT, Bluetooth BLE, or Share Image, dispatch directly
+      if (cfg.mode !== 'browser') {
+        printingRef.current = true;
+        setPrintingBusy(true);
+        void dispatchThermalPrint(payload, effectiveWidth, cfg.mode)
+          .then((res) => {
+            notify(res.message, 'success');
+          })
+          .catch((err) => {
+            notify(err instanceof Error ? err.message : 'Thermal print failed.', 'error');
+          })
+          .finally(() => {
+            printingRef.current = false;
+            setPrintingBusy(false);
+          });
+        return;
+      }
+
       printingRef.current = true;
       setPrintingBusy(true);
-      setReceiptModal({ payload, paperWidth, billId });
+      setReceiptModal({ payload, paperWidth: effectiveWidth, billId });
 
       const finish = () => {
         printingRef.current = false;
@@ -302,66 +361,104 @@ export default function App() {
         window.setTimeout(finish, 1200);
       }, 120);
     },
-    [runBrowserPrintAfterPaint]
+    [notify, runBrowserPrintAfterPaint]
   );
 
   const printedBillIdsRef = useRef<Set<number>>(new Set());
 
-  const handlePrintReceiptModal = useCallback(async () => {
-    if (!receiptModal || printingRef.current) return;
-    printingRef.current = true;
-    setPrintingBusy(true);
+  const handlePrintReceiptModal = useCallback(
+    async (modeOverride?: DevicePrintMode) => {
+      if (!receiptModal || printingRef.current) return;
+      printingRef.current = true;
+      setPrintingBusy(true);
 
-    const billId = receiptModal.billId;
-    const isSalesBill = Boolean(billId) && !receiptModal.payload.isReturnSlip;
-    let resolvedDuplicate =
-      Boolean(receiptModal.payload.isDuplicate) ||
-      (isSalesBill && billId !== null && printedBillIdsRef.current.has(billId));
+      const activeMode = modeOverride ?? devicePrinterConfigRef.current.mode;
+      const billId = receiptModal.billId;
+      const isSalesBill = Boolean(billId) && !receiptModal.payload.isReturnSlip;
+      let resolvedDuplicate =
+        Boolean(receiptModal.payload.isDuplicate) ||
+        (isSalesBill && billId !== null && printedBillIdsRef.current.has(billId));
 
-    if (isSalesBill && billId) {
-      try {
-        const res = await recordBillPrintOfflineSafe(billId);
-        resolvedDuplicate = res.isDuplicate;
-        setBills((prev) =>
-          prev.map((b) => (b.id === billId ? { ...b, printCount: res.printCount } : b))
-        );
-      } catch {
-        // Offline or network hiccup: rely on local duplicate tracker so counter printing is never blocked
-      }
-      printedBillIdsRef.current.add(billId);
-      setReceiptModal((prev) =>
-        prev ? { ...prev, payload: { ...prev.payload, isDuplicate: resolvedDuplicate } } : null
-      );
-    }
-
-    let unlocked = false;
-    const unlock = () => {
-      if (unlocked) return;
-      unlocked = true;
-      printingRef.current = false;
-      setPrintingBusy(false);
-    };
-
-    const handleAfterPrint = () => {
-      unlock();
       if (isSalesBill && billId) {
+        try {
+          const res = await recordBillPrintOfflineSafe(billId);
+          resolvedDuplicate = res.isDuplicate;
+          setBills((prev) =>
+            prev.map((b) => (b.id === billId ? { ...b, printCount: res.printCount } : b))
+          );
+        } catch {
+          // Offline or network hiccup: rely on local duplicate tracker so counter printing is never blocked
+        }
+        printedBillIdsRef.current.add(billId);
         setReceiptModal((prev) =>
-          prev && prev.billId === billId
-            ? { ...prev, payload: { ...prev.payload, isDuplicate: true } }
-            : prev
+          prev ? { ...prev, payload: { ...prev.payload, isDuplicate: resolvedDuplicate } } : null
         );
       }
-    };
 
-    window.addEventListener('afterprint', handleAfterPrint, { once: true });
+      const payloadToPrint: ReceiptPayload = {
+        ...receiptModal.payload,
+        isDuplicate: resolvedDuplicate,
+      };
 
-    window.requestAnimationFrame(() => {
+      // Non-browser direct modes: RawBT (Android), Web Bluetooth BLE, or iOS/Mobile Share PNG
+      if (activeMode !== 'browser') {
+        try {
+          const res = await dispatchThermalPrint(
+            payloadToPrint,
+            receiptModal.paperWidth,
+            activeMode
+          );
+          notify(res.message, 'success');
+          if (isSalesBill && billId) {
+            setReceiptModal((prev) =>
+              prev && prev.billId === billId
+                ? { ...prev, payload: { ...prev.payload, isDuplicate: true } }
+                : prev
+            );
+          }
+        } catch (err) {
+          notify(
+            err instanceof Error ? err.message : 'Could not print to thermal printer.',
+            'error'
+          );
+        } finally {
+          printingRef.current = false;
+          setPrintingBusy(false);
+        }
+        return;
+      }
+
+      // Standard Browser / System Print (USB, AirPrint, Android Print Service)
+      let unlocked = false;
+      const unlock = () => {
+        if (unlocked) return;
+        unlocked = true;
+        printingRef.current = false;
+        setPrintingBusy(false);
+      };
+
+      const handleAfterPrint = () => {
+        unlock();
+        if (isSalesBill && billId) {
+          setReceiptModal((prev) =>
+            prev && prev.billId === billId
+              ? { ...prev, payload: { ...prev.payload, isDuplicate: true } }
+              : prev
+          );
+        }
+      };
+
+      window.addEventListener('afterprint', handleAfterPrint, { once: true });
+
       window.requestAnimationFrame(() => {
-        window.print();
-        window.setTimeout(unlock, 1500);
+        window.requestAnimationFrame(() => {
+          window.print();
+          window.setTimeout(unlock, 1500);
+        });
       });
-    });
-  }, [receiptModal]);
+    },
+    [notify, receiptModal]
+  );
 
   // Subscribe to SSE Print Queue & Offline-to-Online Auto-Sync when signed in
   const signedInUserId = user?.id ?? null;
@@ -547,7 +644,7 @@ export default function App() {
     { id: 'audit-log', label: 'Audit Log', shortLabel: 'Audit', icon: ShieldCheck, allowed: canAuditLog },
     {
       id: 'printer',
-      label: 'Printer & Cloudflare',
+      label: 'Printers & Bluetooth',
       shortLabel: 'Printer',
       icon: Printer,
       allowed: canPrinter,
@@ -690,7 +787,10 @@ export default function App() {
               onInspectBill={(bill) =>
                 setReceiptModal({
                   payload: billToReceiptPayload(bill),
-                  paperWidth: settings.defaultPaperWidth,
+                  paperWidth: resolveEffectivePaperWidth(
+                    settings.defaultPaperWidth,
+                    devicePrinterConfig
+                  ),
                   billId: bill.id,
                 })
               }
@@ -721,7 +821,10 @@ export default function App() {
                 }
                 setReceiptModal({
                   payload: printJob ? printJob.payload : billToReceiptPayload(bill),
-                  paperWidth: printJob ? printJob.paperWidth : settings.defaultPaperWidth,
+                  paperWidth: resolveEffectivePaperWidth(
+                    printJob ? printJob.paperWidth : settings.defaultPaperWidth,
+                    devicePrinterConfig
+                  ),
                   billId: bill.id,
                 });
                 notify(
@@ -762,7 +865,10 @@ export default function App() {
                 if (printJob) {
                   setReceiptModal({
                     payload: printJob.payload,
-                    paperWidth: printJob.paperWidth,
+                    paperWidth: resolveEffectivePaperWidth(
+                      printJob.paperWidth,
+                      devicePrinterConfig
+                    ),
                     billId: null,
                   });
                 }
@@ -772,7 +878,11 @@ export default function App() {
                 );
               }}
               onInspectReturnSlip={(payload, paperWidth) =>
-                setReceiptModal({ payload, paperWidth, billId: null })
+                setReceiptModal({
+                  payload,
+                  paperWidth: resolveEffectivePaperWidth(paperWidth, devicePrinterConfig),
+                  billId: null,
+                })
               }
               onNotify={notify}
             />
@@ -796,7 +906,10 @@ export default function App() {
               onInspectBill={(bill) =>
                 setReceiptModal({
                   payload: billToReceiptPayload(bill),
-                  paperWidth: settings.defaultPaperWidth,
+                  paperWidth: resolveEffectivePaperWidth(
+                    settings.defaultPaperWidth,
+                    devicePrinterConfig
+                  ),
                   billId: bill.id,
                 })
               }
@@ -992,56 +1105,140 @@ export default function App() {
               />
             </div>
 
-            <div className="p-4 border-t border-[#E9DFD9] flex flex-wrap items-center justify-between gap-2 bg-white">
-              <div className="inline-flex items-center p-0.5 bg-[#FAF7F4] border border-[#E9DFD9] rounded-md">
-                {(['58mm', '80mm'] as const).map((w) => (
-                  <button
-                    key={w}
-                    type="button"
-                    onClick={() =>
-                      setReceiptModal((prev) => (prev ? { ...prev, paperWidth: w } : null))
-                    }
-                    className={`px-2.5 py-1 text-xs font-mono rounded cursor-pointer ${
-                      receiptModal.paperWidth === w ? 'bg-[#6B1E33] text-white' : 'text-[#6E5A56]'
-                    }`}
-                  >
-                    {w}
-                  </button>
-                ))}
+            <div className="p-4 border-t border-[#E9DFD9] space-y-3 bg-white">
+              {/* Device Print Method Selector (Available to all cashiers on Android, iOS & Desktop) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-[#6E5A56]">
+                  <span className="font-semibold uppercase tracking-wider">Print Via (This Device)</span>
+                  {devicePrinterConfig.mode === 'bluetooth' && blePrinterState.connected && (
+                    <span className="font-mono text-[#2E7D5B] font-semibold truncate max-w-[170px]">
+                      {blePrinterState.deviceName}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-4 gap-1 p-1 bg-[#FAF7F4] border border-[#E9DFD9] rounded-lg">
+                  {(
+                    [
+                      { id: 'rawbt', label: 'RawBT', icon: Smartphone },
+                      {
+                        id: 'bluetooth',
+                        label: 'Bluetooth',
+                        icon: blePrinterState.connected ? BluetoothConnected : Bluetooth,
+                      },
+                      { id: 'share-image', label: 'Share/iOS', icon: Share2 },
+                      { id: 'browser', label: 'Browser', icon: Printer },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = devicePrinterConfig.mode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          saveDevicePrinterConfig({ mode: opt.id });
+                        }}
+                        className={`h-8 px-1.5 rounded-md text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#6B1E33] text-white'
+                            : 'text-[#6E5A56] hover:text-[#2B1D1B] hover:bg-white'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {devicePrinterConfig.mode === 'browser' && platformCaps.isAndroid && (
+                  <p className="text-[11px] text-[#6E5A56]">
+                    Using RawBT on Android? Tap <strong className="text-[#6B1E33]">RawBT</strong> above for 1-tap Bluetooth thermal printing.
+                  </p>
+                )}
+                {devicePrinterConfig.mode === 'browser' && platformCaps.isIOS && (
+                  <p className="text-[11px] text-[#6E5A56]">
+                    On iPhone/iPad? Tap <strong className="text-[#6B1E33]">Share/iOS</strong> to send this receipt to your Bluetooth printer app.
+                  </p>
+                )}
+                {devicePrinterConfig.mode === 'bluetooth' && !blePrinterState.supported && (
+                  <p className="text-[11px] text-[#B45309]">
+                    {platformCaps.isIOS
+                      ? 'iOS Safari blocks Web Bluetooth. Use Share/iOS above, or open VelVora POS in Bluefy Browser.'
+                      : 'Web Bluetooth requires Chrome/Edge. On Android, tap RawBT above.'}
+                  </p>
+                )}
               </div>
 
-              <div className="flex items-center gap-2">
-                {receiptModal.billId && receiptModal.billId > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center p-0.5 bg-[#FAF7F4] border border-[#E9DFD9] rounded-md">
+                  {(['58mm', '80mm'] as const).map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => {
+                        setReceiptModal((prev) => (prev ? { ...prev, paperWidth: w } : null));
+                        saveDevicePrinterConfig({ paperWidthOverride: w });
+                      }}
+                      className={`px-2.5 py-1 text-xs font-mono rounded cursor-pointer ${
+                        receiptModal.paperWidth === w ? 'bg-[#6B1E33] text-white' : 'text-[#6E5A56]'
+                      }`}
+                    >
+                      {w}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {receiptModal.billId && receiptModal.billId > 0 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await apiRequest('/api/print-jobs', {
+                            method: 'POST',
+                            body: {
+                              billId: receiptModal.billId,
+                              paperWidth: receiptModal.paperWidth,
+                            },
+                          });
+                          notify('Sent to Cloud Print Queue for counter printer.', 'success');
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : 'Print queue failed.', 'error');
+                        }
+                      }}
+                      className="h-10 px-3 rounded-lg border border-[#E9DFD9] hover:bg-[#FAF7F4] text-xs font-semibold text-[#2B1D1B] cursor-pointer"
+                    >
+                      Queue Counter
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={async () => {
-                      try {
-                        await apiRequest('/api/print-jobs', {
-                          method: 'POST',
-                          body: {
-                            billId: receiptModal.billId,
-                            paperWidth: receiptModal.paperWidth,
-                          },
-                        });
-                        notify('Sent to Cloud Print Queue for counter printer.', 'success');
-                      } catch (err) {
-                        notify(err instanceof Error ? err.message : 'Print queue failed.', 'error');
-                      }
-                    }}
-                    className="h-10 px-3.5 rounded-lg border border-[#E9DFD9] hover:bg-[#FAF7F4] text-xs font-semibold text-[#2B1D1B] cursor-pointer"
+                    disabled={printingBusy}
+                    onClick={() => void handlePrintReceiptModal()}
+                    className="h-10 px-4 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
                   >
-                    Queue Remote Print
+                    {devicePrinterConfig.mode === 'bluetooth' ? (
+                      <Bluetooth className="w-4 h-4" />
+                    ) : devicePrinterConfig.mode === 'share-image' ? (
+                      <Share2 className="w-4 h-4" />
+                    ) : (
+                      <Printer className="w-4 h-4" />
+                    )}
+                    <span>
+                      {printingBusy
+                        ? 'Printing...'
+                        : devicePrinterConfig.mode === 'rawbt'
+                          ? 'Print via RawBT'
+                          : devicePrinterConfig.mode === 'bluetooth'
+                            ? blePrinterState.connected
+                              ? 'Print Bluetooth'
+                              : 'Connect & Print'
+                            : devicePrinterConfig.mode === 'share-image'
+                              ? 'Share to Printer'
+                              : 'Print Now'}
+                    </span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  disabled={printingBusy}
-                  onClick={() => void handlePrintReceiptModal()}
-                  className="h-10 px-4 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-                >
-                  <Printer className="w-4 h-4" />
-                  <span>{printingBusy ? 'Printing...' : 'Print Now'}</span>
-                </button>
+                </div>
               </div>
             </div>
           </div>

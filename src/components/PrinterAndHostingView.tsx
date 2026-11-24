@@ -1,5 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bluetooth,
+  BluetoothConnected,
+  BluetoothOff,
   Check,
   Cloud,
   Copy,
@@ -9,8 +12,28 @@ import {
   RefreshCw,
   Save,
   ScanBarcode,
+  Share2,
+  Smartphone,
 } from 'lucide-react';
 import { apiRequest, downloadBridgeScriptFile } from '../lib/api.ts';
+import {
+  connectBluetoothPrinter,
+  detectPlatformCapabilities,
+  disconnectBluetoothPrinter,
+  dispatchThermalPrint,
+  getBluetoothPrinterState,
+  loadDevicePrinterConfig,
+  resolveEffectivePaperWidth,
+  saveDevicePrinterConfig,
+  subscribeBluetoothPrinterState,
+  subscribeDevicePrinterConfig,
+} from '../lib/thermalPrinter.ts';
+import type {
+  BluetoothPrinterState,
+  DevicePrintMode,
+  DevicePrinterConfig,
+  RawBtTransport,
+} from '../lib/thermalPrinter.ts';
 import { ThermalReceipt } from './ThermalReceipt.tsx';
 import type { PaperWidth, PrintJob, StoreSettings } from '../types/pos.ts';
 
@@ -51,10 +74,86 @@ export function PrinterAndHostingView({
   const [togglingBarcode, setTogglingBarcode] = useState(false);
   const [revealedBridgeToken, setRevealedBridgeToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [previewWidth, setPreviewWidth] = useState<PaperWidth>(settings.defaultPaperWidth);
+  const [previewWidth, setPreviewWidth] = useState<PaperWidth>(() =>
+    resolveEffectivePaperWidth(settings.defaultPaperWidth)
+  );
   const [sendingTest, setSendingTest] = useState(false);
 
+  // Per-device Bluetooth / RawBT / iOS printer state
+  const platform = useMemo(() => detectPlatformCapabilities(), []);
+  const [deviceConfig, setDeviceConfig] = useState<DevicePrinterConfig>(() =>
+    loadDevicePrinterConfig()
+  );
+  const [bleState, setBleState] = useState<BluetoothPrinterState>(() =>
+    getBluetoothPrinterState()
+  );
+  const [deviceTestBusy, setDeviceTestBusy] = useState<DevicePrintMode | null>(null);
+
+  useEffect(() => {
+    const unsubCfg = subscribeDevicePrinterConfig(setDeviceConfig);
+    const unsubBle = subscribeBluetoothPrinterState(setBleState);
+    return () => {
+      unsubCfg();
+      unsubBle();
+    };
+  }, []);
+
   const serverOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://pos.velvora.pk';
+
+  function updateDeviceConfig(patch: Partial<DevicePrinterConfig>) {
+    const next = saveDevicePrinterConfig(patch);
+    setDeviceConfig(next);
+    if (patch.paperWidthOverride) {
+      setPreviewWidth(resolveEffectivePaperWidth(settings.defaultPaperWidth, next));
+    }
+  }
+
+  async function handleConnectBle() {
+    try {
+      const state = await connectBluetoothPrinter();
+      updateDeviceConfig({ mode: 'bluetooth' });
+      onNotify(`Connected to ${state.deviceName || 'Bluetooth Thermal Printer'}.`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Could not connect to Bluetooth printer.',
+        'error'
+      );
+    }
+  }
+
+  async function handleDeviceTestPrint(mode: DevicePrintMode) {
+    setDeviceTestBusy(mode);
+    try {
+      const testPayload = {
+        ...samplePayload,
+        billNumber: 'VLV-BT-TEST',
+        createdAt: new Date().toISOString(),
+        customerName: 'Bluetooth Printer Test',
+      };
+      const effectiveWidth = resolveEffectivePaperWidth(previewWidth, deviceConfig);
+      if (mode === 'browser') {
+        onBrowserPrintJob({
+          id: 0,
+          billId: null,
+          billNumber: testPayload.billNumber,
+          paperWidth: effectiveWidth,
+          status: 'pending',
+          payload: testPayload,
+          requestedBy: 'Test',
+          errorMessage: null,
+          createdAt: testPayload.createdAt,
+          printedAt: null,
+        });
+        return;
+      }
+      const res = await dispatchThermalPrint(testPayload, effectiveWidth, mode);
+      onNotify(res.message, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Thermal test print failed.', 'error');
+    } finally {
+      setDeviceTestBusy(null);
+    }
+  }
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
@@ -189,6 +288,425 @@ cloudflared tunnel --url http://localhost:3000`;
 
   return (
     <div className="space-y-6">
+      {/* SECTION 0: Mobile & Bluetooth Thermal Printer (Android RawBT, Direct BLE & iOS) */}
+      <section className="bg-white border border-[#E9DFD9] rounded-xl overflow-hidden">
+        <div className="p-5 border-b border-[#E9DFD9] flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#F8EFF1] text-[#6B1E33] flex items-center justify-center shrink-0">
+              <Bluetooth className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-display text-2xl font-semibold text-[#2B1D1B] leading-tight">
+                Bluetooth &amp; Mobile Thermal Printer (This Device)
+              </h2>
+              <p className="text-xs text-[#6E5A56] mt-0.5">
+                Choose how receipts print from this phone, tablet, or computer. Saved automatically on this device.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-mono text-[11px] text-[#6E5A56] px-2.5 py-1.5 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9]">
+              Active Mode:{' '}
+              <strong className="text-[#6B1E33]">
+                {deviceConfig.mode === 'rawbt'
+                  ? 'RawBT (Android)'
+                  : deviceConfig.mode === 'bluetooth'
+                    ? bleState.connected
+                      ? `BLE (${bleState.deviceName})`
+                      : 'Bluetooth BLE'
+                    : deviceConfig.mode === 'share-image'
+                      ? 'Share to Printer App'
+                      : 'Browser Print'}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-5">
+          {/* 4 Print Mode Selector Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {/* MODE 1: RawBT App (Android Bluetooth) */}
+            <div
+              className={`rounded-xl border p-4 transition-colors ${
+                deviceConfig.mode === 'rawbt'
+                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
+                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateDeviceConfig({ mode: 'rawbt' });
+                    onNotify('This device will now print directly to RawBT Bluetooth printer.', 'success');
+                  }}
+                  className="text-left flex-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-[#6B1E33] shrink-0" />
+                    <span className="text-sm font-semibold text-[#2B1D1B]">
+                      RawBT App (Android Bluetooth)
+                    </span>
+                    {platform.isAndroid && (
+                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wide text-[#6B1E33]">
+                        Recommended
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
+                    Sends raw ESC/POS commands directly to your installed RawBT app so your already-paired Classic or BLE Bluetooth printer prints receipts in 1 tap.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateDeviceConfig({ mode: 'rawbt' })}
+                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
+                    deviceConfig.mode === 'rawbt'
+                      ? 'bg-[#6B1E33] text-white'
+                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
+                  }`}
+                >
+                  {deviceConfig.mode === 'rawbt' ? 'Active' : 'Use RawBT'}
+                </button>
+              </div>
+
+              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs text-[#6E5A56]">
+                  <span>Delivery:</span>
+                  <select
+                    value={deviceConfig.rawBtTransport}
+                    onChange={(e) =>
+                      updateDeviceConfig({
+                        rawBtTransport: e.target.value as RawBtTransport,
+                      })
+                    }
+                    className="h-8 px-2 rounded-md border border-[#E9DFD9] bg-white text-xs text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33]"
+                  >
+                    <option value="intent">Android Intent (Chrome / PWA)</option>
+                    <option value="scheme">Direct rawbt: Link (Firefox / Samsung)</option>
+                    <option value="websocket">RawBT WebSocket (localhost:40213)</option>
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={deviceTestBusy === 'rawbt'}
+                  onClick={() => {
+                    updateDeviceConfig({ mode: 'rawbt' });
+                    void handleDeviceTestPrint('rawbt');
+                  }}
+                  className="h-8 px-3 rounded-md bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>{deviceTestBusy === 'rawbt' ? 'Sending...' : 'Test Print RawBT'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* MODE 2: Direct Bluetooth (Web BLE) */}
+            <div
+              className={`rounded-xl border p-4 transition-colors ${
+                deviceConfig.mode === 'bluetooth'
+                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
+                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateDeviceConfig({ mode: 'bluetooth' })}
+                  className="text-left flex-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    {bleState.connected ? (
+                      <BluetoothConnected className="w-4 h-4 text-[#2E7D5B] shrink-0" />
+                    ) : (
+                      <Bluetooth className="w-4 h-4 text-[#6B1E33] shrink-0" />
+                    )}
+                    <span className="text-sm font-semibold text-[#2B1D1B]">
+                      Direct Bluetooth (Web BLE)
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
+                    Pair BLE 58mm/80mm thermal printers directly in Chrome/Edge (Android &amp; Desktop) or in the free <strong>Bluefy</strong> browser on iPhone/iPad — no RawBT needed.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateDeviceConfig({ mode: 'bluetooth' })}
+                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
+                    deviceConfig.mode === 'bluetooth'
+                      ? 'bg-[#6B1E33] text-white'
+                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
+                  }`}
+                >
+                  {deviceConfig.mode === 'bluetooth' ? 'Active' : 'Use BLE'}
+                </button>
+              </div>
+
+              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex flex-wrap items-center justify-between gap-2">
+                {bleState.connected ? (
+                  <div className="flex items-center gap-2 text-xs text-[#2E7D5B] font-semibold">
+                    <span>Connected: {bleState.deviceName}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        disconnectBluetoothPrinter();
+                        onNotify('Bluetooth printer disconnected.', 'success');
+                      }}
+                      className="h-7 px-2 rounded border border-[#E9DFD9] bg-white text-[#6E5A56] hover:text-[#B91C1C] font-medium inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <BluetoothOff className="w-3 h-3" />
+                      <span>Disconnect</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={bleState.connecting}
+                    onClick={() => void handleConnectBle()}
+                    className="h-8 px-3 rounded-md border border-[#6B1E33] bg-white hover:bg-[#F8EFF1] text-[#6B1E33] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    <Bluetooth className="w-3.5 h-3.5" />
+                    <span>
+                      {bleState.connecting ? 'Searching...' : 'Connect Bluetooth Printer'}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={deviceTestBusy === 'bluetooth' || !bleState.supported}
+                  onClick={() => {
+                    updateDeviceConfig({ mode: 'bluetooth' });
+                    void handleDeviceTestPrint('bluetooth');
+                  }}
+                  className="h-8 px-3 rounded-md bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>{deviceTestBusy === 'bluetooth' ? 'Printing...' : 'Test Print BLE'}</span>
+                </button>
+              </div>
+
+              {!bleState.supported && (
+                <div className="mt-2 text-[11px] text-[#B45309] leading-relaxed">
+                  {platform.isIOS
+                    ? 'iOS Safari does not expose Web Bluetooth. Use "Share to Printer App" on Safari, or open VelVora POS inside Bluefy — Web BLE Browser (free on App Store) for direct BLE.'
+                    : 'This browser does not expose Web Bluetooth. Use Chrome/Edge or select RawBT mode on Android.'}
+                </div>
+              )}
+            </div>
+
+            {/* MODE 3: iOS & Mobile Share to Printer App (Thermal PNG) */}
+            <div
+              className={`rounded-xl border p-4 transition-colors ${
+                deviceConfig.mode === 'share-image'
+                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
+                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateDeviceConfig({ mode: 'share-image' });
+                    onNotify('This device will now share crisp thermal receipt images to your printer app.', 'success');
+                  }}
+                  className="text-left flex-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Share2 className="w-4 h-4 text-[#6B1E33] shrink-0" />
+                    <span className="text-sm font-semibold text-[#2B1D1B]">
+                      Share to Printer App (iOS Safari / Android)
+                    </span>
+                    {platform.isIOS && (
+                      <span className="text-[10px] font-mono font-semibold uppercase tracking-wide text-[#6B1E33]">
+                        Best for iOS Safari
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
+                    Generates a crisp 58mm (384px) or 80mm (576px) thermal PNG receipt and opens your phone&apos;s Share Sheet — tap your Bluetooth thermal printer app (or WhatsApp) to print.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateDeviceConfig({ mode: 'share-image' })}
+                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
+                    deviceConfig.mode === 'share-image'
+                      ? 'bg-[#6B1E33] text-white'
+                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
+                  }`}
+                >
+                  {deviceConfig.mode === 'share-image' ? 'Active' : 'Use Share'}
+                </button>
+              </div>
+
+              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#6E5A56]">
+                  Works with iPhone/iPad printer apps, RawBT Share, &amp; WhatsApp
+                </span>
+                <button
+                  type="button"
+                  disabled={deviceTestBusy === 'share-image'}
+                  onClick={() => {
+                    updateDeviceConfig({ mode: 'share-image' });
+                    void handleDeviceTestPrint('share-image');
+                  }}
+                  className="h-8 px-3 rounded-md bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 shrink-0 cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>{deviceTestBusy === 'share-image' ? 'Building...' : 'Test Share'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* MODE 4: System / Browser Print */}
+            <div
+              className={`rounded-xl border p-4 transition-colors ${
+                deviceConfig.mode === 'browser'
+                  ? 'border-[#6B1E33] bg-[#F8EFF1]/60'
+                  : 'border-[#E9DFD9] bg-[#FAF7F4]/50 hover:border-[#C98A97]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateDeviceConfig({ mode: 'browser' })}
+                  className="text-left flex-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Printer className="w-4 h-4 text-[#6B1E33] shrink-0" />
+                    <span className="text-sm font-semibold text-[#2B1D1B]">
+                      Browser / System Print
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#6E5A56] mt-1 leading-relaxed">
+                    Uses your computer or phone&apos;s standard print dialog for USB thermal printers, AirPrint Wi-Fi printers, or Android Print Services.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateDeviceConfig({ mode: 'browser' })}
+                  className={`h-8 px-2.5 rounded-md text-xs font-semibold shrink-0 cursor-pointer ${
+                    deviceConfig.mode === 'browser'
+                      ? 'bg-[#6B1E33] text-white'
+                      : 'bg-white border border-[#E9DFD9] text-[#2B1D1B]'
+                  }`}
+                >
+                  {deviceConfig.mode === 'browser' ? 'Active' : 'Use Browser'}
+                </button>
+              </div>
+
+              <div className="mt-3 pt-3 border-t border-[#E9DFD9] flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#6E5A56]">
+                  Best for Desktop USB / LAN / AirPrint
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateDeviceConfig({ mode: 'browser' });
+                    void handleDeviceTestPrint('browser');
+                  }}
+                  className="h-8 px-3 rounded-md border border-[#E9DFD9] bg-white hover:bg-[#FAF7F4] text-[#2B1D1B] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Test System Print</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Thermal Paper Width & Cut Controls (Device-Local) */}
+          <div className="p-4 rounded-xl bg-[#FAF7F4] border border-[#E9DFD9] grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
+            <label className="block">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6E5A56]">
+                This Device Paper Width
+              </span>
+              <select
+                value={deviceConfig.paperWidthOverride}
+                onChange={(e) =>
+                  updateDeviceConfig({
+                    paperWidthOverride: e.target.value as PaperWidth | 'store-default',
+                  })
+                }
+                className="mt-1 w-full h-9 px-2.5 rounded-lg border border-[#E9DFD9] bg-white font-mono text-xs text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33]"
+              >
+                <option value="store-default">
+                  Store Default ({settings.defaultPaperWidth})
+                </option>
+                <option value="58mm">58mm Bluetooth (32 cols)</option>
+                <option value="80mm">80mm Thermal (48 cols)</option>
+              </select>
+            </label>
+
+            <label className="block">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6E5A56]">
+                Paper Feed Before Tear
+              </span>
+              <select
+                value={deviceConfig.feedLines}
+                onChange={(e) =>
+                  updateDeviceConfig({ feedLines: Number(e.target.value) })
+                }
+                className="mt-1 w-full h-9 px-2.5 rounded-lg border border-[#E9DFD9] bg-white font-mono text-xs text-[#2B1D1B] focus:outline-none focus:border-[#6B1E33]"
+              >
+                <option value={2}>2 lines (compact)</option>
+                <option value={3}>3 lines (standard)</option>
+                <option value={4}>4 lines (portable tear bar)</option>
+                <option value={5}>5 lines (extra margin)</option>
+              </select>
+            </label>
+
+            <div className="flex items-center justify-between md:justify-end gap-3 pt-2 md:pt-4">
+              <div className="text-xs">
+                <div className="font-semibold text-[#2B1D1B]">Auto-Cut Command</div>
+                <div className="text-[11px] text-[#6E5A56]">Turn OFF for mini cutters without blade</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={deviceConfig.autoCut}
+                onClick={() => updateDeviceConfig({ autoCut: !deviceConfig.autoCut })}
+                className={`h-9 px-3 rounded-lg border text-xs font-semibold shrink-0 cursor-pointer ${
+                  deviceConfig.autoCut
+                    ? 'bg-[#6B1E33] border-[#6B1E33] text-white'
+                    : 'bg-white border-[#E9DFD9] text-[#2B1D1B]'
+                }`}
+              >
+                {deviceConfig.autoCut ? 'Cut ON' : 'Cut OFF'}
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Platform Setup Checklist (Android RawBT vs iOS) */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+            <div className="p-3.5 rounded-xl border border-[#E9DFD9] bg-white">
+              <div className="font-semibold text-[#6B1E33]">
+                Android Setup (with RawBT — Ready in 10 Seconds)
+              </div>
+              <ol className="mt-1.5 space-y-1 text-[#6E5A56] list-decimal list-inside leading-relaxed">
+                <li>Keep your Bluetooth thermal printer connected in the <strong>RawBT</strong> app.</li>
+                <li>Select <strong>RawBT App (Android Bluetooth)</strong> above (or right inside any Bill Receipt popup).</li>
+                <li>Tap <strong>Test Print RawBT</strong> — Chrome/PWA hands the ESC/POS receipt straight to RawBT and prints immediately.</li>
+                <li>If using a 58mm portable printer, set <strong>This Device Paper Width</strong> to <strong>58mm</strong>.</li>
+              </ol>
+            </div>
+
+            <div className="p-3.5 rounded-xl border border-[#E9DFD9] bg-white">
+              <div className="font-semibold text-[#6B1E33]">
+                iOS Setup (iPhone &amp; iPad Bluetooth Thermal Printer)
+              </div>
+              <ol className="mt-1.5 space-y-1 text-[#6E5A56] list-decimal list-inside leading-relaxed">
+                <li><strong>Option A (Safari / Home Screen App):</strong> Select <strong>Share to Printer App</strong>, tap Print, and pick your iOS Bluetooth thermal printer app (e.g. Bluetooth Print, Thermal Printer, Rongta, Xprinter, Munbyn) from the Share Sheet.</li>
+                <li><strong>Option B (1-Tap Direct Bluetooth on iOS):</strong> Open VelVora POS inside the free <strong>Bluefy — Web BLE Browser</strong> (App Store), then tap <strong>Connect Bluetooth Printer</strong> above.</li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* SECTION 1: Cloud Print Queue & Counter Station */}
       <section className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         <div className="xl:col-span-7 bg-white border border-[#E9DFD9] rounded-xl overflow-hidden">
