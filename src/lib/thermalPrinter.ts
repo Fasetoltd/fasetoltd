@@ -1144,6 +1144,76 @@ export async function connectBluetoothPrinter(options?: {
   }
 }
 
+export interface AutoPairLoginResult {
+  outcome: 'connected' | 'standby' | 'unsupported' | 'needs-gesture' | 'cancelled' | 'error';
+  deviceName?: string | null;
+  message?: string;
+}
+
+/**
+ * Called immediately on POS login:
+ * 1. If a printer was previously paired, automatically restores & reconnects with zero popup.
+ * 2. If no printer has been paired on this device yet, immediately opens the Bluetooth pairing
+ *    dialog while the Sign-In button click user gesture is still active.
+ */
+export async function autoPairBluetoothOnLogin(): Promise<AutoPairLoginResult> {
+  const bt = getNavigatorBluetooth();
+  if (!bt) {
+    return { outcome: 'unsupported' };
+  }
+
+  if (activeBleDevice?.gatt?.connected && activeBleChar) {
+    return {
+      outcome: 'connected',
+      deviceName: bleState.deviceName,
+      message: `Bluetooth printer ready: ${bleState.deviceName || 'Thermal Printer'}.`,
+    };
+  }
+
+  // Step 1: Silently restore & connect any already-saved paired printer (zero popup)
+  try {
+    const restored = await restoreSavedBluetoothPrinter({ silent: true });
+    if (restored?.connected) {
+      return {
+        outcome: 'connected',
+        deviceName: restored.deviceName,
+        message: `Bluetooth printer connected: ${restored.deviceName || 'Thermal Printer'}.`,
+      };
+    }
+  } catch {
+    // proceed to check whether a saved device exists in standby
+  }
+
+  // If browser remembered a paired device handle but printer is currently powered off, stay in standby auto-wake
+  if (activeBleDevice) {
+    return {
+      outcome: 'standby',
+      deviceName: bleState.savedDeviceName,
+      message: `Saved printer (${bleState.savedDeviceName || 'Bluetooth Printer'}) is in standby — turn it on to auto-connect.`,
+    };
+  }
+
+  // Step 2: First-time login on this device — launch Bluetooth pairing dialog immediately
+  try {
+    const state = await connectBluetoothPrinter({ forcePicker: true });
+    return {
+      outcome: 'connected',
+      deviceName: state.deviceName,
+      message: `Paired & saved Bluetooth printer: ${state.deviceName || 'Thermal Printer'}.`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/cancel/i.test(msg)) {
+      return { outcome: 'cancelled' };
+    }
+    if (/gesture|activation|SecurityError/i.test(msg)) {
+      updateBleState({ lastError: null });
+      return { outcome: 'needs-gesture' };
+    }
+    return { outcome: 'error', message: msg };
+  }
+}
+
 export function disconnectBluetoothPrinter(): void {
   manualDisconnectRequested = true;
   if (reconnectTimerRef !== null) {

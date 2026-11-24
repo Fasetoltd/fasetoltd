@@ -297,16 +297,14 @@ export function BillsView({
                       >
                         Receipt
                       </button>
-                      {bill.id > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void onQueuePrint(bill)}
-                          className="h-9 px-3 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                          <span>Print</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => void onQueuePrint(bill)}
+                        className="h-9 px-3 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Print</span>
+                      </button>
                       {canProcessReturns && bill.status === 'completed' && bill.id > 0 && (
                         <button
                           type="button"

@@ -33,6 +33,8 @@ import {
   syncOfflineQueue,
 } from './lib/offlineSync.ts';
 import {
+  autoPairBluetoothOnLogin,
+  connectBluetoothPrinter,
   detectPlatformCapabilities,
   getBluetoothPrinterState,
   loadDevicePrinterConfig,
@@ -312,82 +314,81 @@ export default function App() {
     [loadWorkspaceData, notify]
   );
 
-  const triggerBrowserPrint = useCallback(
-    (payload: ReceiptPayload, paperWidth: PaperWidth, _billId: number | null) => {
-      if (printingRef.current) return;
-      const cfg = devicePrinterConfigRef.current;
-      const effectiveWidth = resolveEffectivePaperWidth(paperWidth, cfg);
+  const printedBillIdsRef = useRef<Set<number>>(new Set());
 
+  const printReceiptDirect = useCallback(
+    async (
+      payload: ReceiptPayload,
+      paperWidth: PaperWidth,
+      billId: number | null
+    ): Promise<boolean> => {
+      if (printingRef.current) return false;
       printingRef.current = true;
       setPrintingBusy(true);
-      void printViaBluetooth(payload, effectiveWidth, cfg)
-        .then((msg) => {
-          notify(msg, 'success');
-        })
-        .catch((err) => {
-          notify(err instanceof Error ? err.message : 'Bluetooth thermal print failed.', 'error');
-        })
-        .finally(() => {
-          printingRef.current = false;
-          setPrintingBusy(false);
-        });
+
+      const cfg = devicePrinterConfigRef.current;
+      const effectiveWidth = resolveEffectivePaperWidth(paperWidth, cfg);
+      const isSalesBill = Boolean(billId) && !payload.isReturnSlip;
+      const resolvedDuplicate =
+        Boolean(payload.isDuplicate) ||
+        (isSalesBill && billId !== null && printedBillIdsRef.current.has(billId));
+
+      const payloadToPrint: ReceiptPayload = {
+        ...payload,
+        isDuplicate: resolvedDuplicate,
+      };
+
+      try {
+        const msg = await printViaBluetooth(payloadToPrint, effectiveWidth, cfg);
+
+        if (isSalesBill && billId) {
+          try {
+            const res = await recordBillPrintOfflineSafe(billId);
+            setBills((prev) =>
+              prev.map((b) => (b.id === billId ? { ...b, printCount: res.printCount } : b))
+            );
+          } catch {
+            // Offline or network hiccup: keep local duplicate tracker
+          }
+          printedBillIdsRef.current.add(billId);
+          setReceiptModal((prev) =>
+            prev && prev.billId === billId
+              ? { ...prev, payload: { ...prev.payload, isDuplicate: true } }
+              : prev
+          );
+        }
+
+        notify(msg, 'success');
+        return true;
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Could not print to Bluetooth thermal printer.',
+          'error'
+        );
+        return false;
+      } finally {
+        printingRef.current = false;
+        setPrintingBusy(false);
+      }
     },
     [notify]
   );
 
-  const printedBillIdsRef = useRef<Set<number>>(new Set());
+  const triggerBrowserPrint = useCallback(
+    (payload: ReceiptPayload, paperWidth: PaperWidth, billId: number | null) => {
+      void printReceiptDirect(payload, paperWidth, billId);
+    },
+    [printReceiptDirect]
+  );
 
   const handlePrintReceiptModal = useCallback(async () => {
-    if (!receiptModal || printingRef.current) return;
-    printingRef.current = true;
-    setPrintingBusy(true);
-
-    const billId = receiptModal.billId;
-    const isSalesBill = Boolean(billId) && !receiptModal.payload.isReturnSlip;
-    let resolvedDuplicate =
-      Boolean(receiptModal.payload.isDuplicate) ||
-      (isSalesBill && billId !== null && printedBillIdsRef.current.has(billId));
-
-    const payloadToPrint: ReceiptPayload = {
-      ...receiptModal.payload,
-      isDuplicate: resolvedDuplicate,
-    };
-
-    try {
-      const msg = await printViaBluetooth(
-        payloadToPrint,
-        receiptModal.paperWidth,
-        devicePrinterConfigRef.current
-      );
-
-      if (isSalesBill && billId) {
-        try {
-          const res = await recordBillPrintOfflineSafe(billId);
-          setBills((prev) =>
-            prev.map((b) => (b.id === billId ? { ...b, printCount: res.printCount } : b))
-          );
-        } catch {
-          // Offline or network hiccup: keep local duplicate tracker
-        }
-        printedBillIdsRef.current.add(billId);
-        setReceiptModal((prev) =>
-          prev && prev.billId === billId
-            ? { ...prev, payload: { ...prev.payload, isDuplicate: true } }
-            : prev
-        );
-      }
-
-      notify(msg, 'success');
-    } catch (err) {
-      notify(
-        err instanceof Error ? err.message : 'Could not print to Bluetooth thermal printer.',
-        'error'
-      );
-    } finally {
-      printingRef.current = false;
-      setPrintingBusy(false);
-    }
-  }, [notify, receiptModal]);
+    if (!receiptModal) return;
+    await printReceiptDirect(
+      receiptModal.payload,
+      receiptModal.paperWidth,
+      receiptModal.billId
+    );
+  }, [printReceiptDirect, receiptModal]);
 
   // Subscribe to SSE Print Queue & Offline-to-Online Auto-Sync when signed in
   const signedInUserId = user?.id ?? null;
@@ -459,6 +460,15 @@ export default function App() {
     setUser(loggedInUser);
     setNeedsSetup(false);
     setActiveTab(resolveDefaultTab(loggedInUser));
+
+    // Automatically reconnect saved Bluetooth printer or launch initial pairing on login
+    void autoPairBluetoothOnLogin().then((res) => {
+      if (res.outcome === 'connected' && res.message) {
+        notify(res.message, 'success');
+      } else if (res.outcome === 'standby' && res.message) {
+        notify(res.message, 'success');
+      }
+    });
   }
 
   function handleLogout() {
@@ -502,17 +512,13 @@ export default function App() {
     };
   }
 
-  async function handleQueuePrintForBill(bill: Bill) {
-    try {
-      const res = await apiRequest<{ job: PrintJob }>('/api/print-jobs', {
-        method: 'POST',
-        body: { billId: bill.id, paperWidth: settings.defaultPaperWidth },
-      });
-      setPrintJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
-      notify(`Bill ${bill.billNumber} sent to Cloud Print Queue.`, 'success');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to queue print job.', 'error');
-    }
+  async function handleDirectPrintForBill(bill: Bill) {
+    const payload = billToReceiptPayload(bill);
+    const width = resolveEffectivePaperWidth(
+      settings.defaultPaperWidth,
+      devicePrinterConfigRef.current
+    );
+    await printReceiptDirect(payload, width, bill.id);
   }
 
   if (booting) {
@@ -684,6 +690,56 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {blePrinterState.supported && (
+              <button
+                type="button"
+                disabled={blePrinterState.connecting}
+                onClick={() => {
+                  if (blePrinterState.connected && canPrinter) {
+                    setActiveTab('printer');
+                    return;
+                  }
+                  void connectBluetoothPrinter({ forcePicker: false })
+                    .then((st) =>
+                      notify(
+                        `Connected & saved ${st.deviceName || 'Bluetooth Printer'}.`,
+                        'success'
+                      )
+                    )
+                    .catch((err) => {
+                      const msg = err instanceof Error ? err.message : 'Pairing failed.';
+                      if (!/cancel/i.test(msg)) notify(msg, 'error');
+                    });
+                }}
+                title={
+                  blePrinterState.connected
+                    ? `Connected: ${blePrinterState.deviceName}`
+                    : blePrinterState.savedDeviceName
+                      ? `Reconnect ${blePrinterState.savedDeviceName}`
+                      : 'Pair Bluetooth Thermal Printer'
+                }
+                className={`h-9 lg:h-10 px-2.5 lg:px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-60 ${
+                  blePrinterState.connected
+                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#2E7D5B]'
+                    : 'bg-white border-[#E9DFD9] hover:border-[#6B1E33] text-[#2B1D1B]'
+                }`}
+              >
+                {blePrinterState.connected ? (
+                  <BluetoothConnected className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Bluetooth className="w-3.5 h-3.5 text-[#6B1E33] shrink-0" />
+                )}
+                <span className="hidden sm:inline max-w-[120px] truncate">
+                  {blePrinterState.connecting
+                    ? 'Pairing...'
+                    : blePrinterState.connected
+                      ? blePrinterState.deviceName || 'Printer Ready'
+                      : blePrinterState.savedDeviceName
+                        ? 'Reconnect Printer'
+                        : 'Pair Printer'}
+                </span>
+              </button>
+            )}
             <PWAInstallButton variant="header" />
             {canNewSale && effectiveTab !== 'new-sale' && (
               <button
@@ -744,26 +800,31 @@ export default function App() {
                   prev.some((c) => c.id === cust.id) ? prev : [...prev, cust]
                 )
               }
-              onSaleCompleted={(bill, printJob, offline) => {
+              onSaleCompleted={(bill, printJob, offline, shouldAutoPrint, chosenPaperWidth) => {
                 if (!offline) {
                   void loadWorkspaceData();
                 }
+                const receiptPayload = printJob ? printJob.payload : billToReceiptPayload(bill);
+                const receiptWidth = resolveEffectivePaperWidth(
+                  chosenPaperWidth ?? (printJob ? printJob.paperWidth : settings.defaultPaperWidth),
+                  devicePrinterConfig
+                );
                 setReceiptModal({
-                  payload: printJob ? printJob.payload : billToReceiptPayload(bill),
-                  paperWidth: resolveEffectivePaperWidth(
-                    printJob ? printJob.paperWidth : settings.defaultPaperWidth,
-                    devicePrinterConfig
-                  ),
+                  payload: receiptPayload,
+                  paperWidth: receiptWidth,
                   billId: bill.id,
                 });
-                notify(
-                  offline
-                    ? `Bill ${bill.billNumber} saved offline in local storage. Will sync automatically when online.`
-                    : printJob
-                      ? `Bill ${bill.billNumber} completed & queued for thermal printing.`
+
+                if (shouldAutoPrint) {
+                  void printReceiptDirect(receiptPayload, receiptWidth, bill.id);
+                } else {
+                  notify(
+                    offline
+                      ? `Bill ${bill.billNumber} saved offline in local storage. Will sync automatically when online.`
                       : `Bill ${bill.billNumber} completed.`,
-                  'success'
-                );
+                    'success'
+                  );
+                }
               }}
               onHoldSaved={() => {
                 if (navigator.onLine && !hasPendingOfflineMutations()) {
@@ -792,19 +853,22 @@ export default function App() {
               onReturnCompleted={(record, printJob) => {
                 void loadWorkspaceData();
                 if (printJob) {
+                  const slipWidth = resolveEffectivePaperWidth(
+                    printJob.paperWidth,
+                    devicePrinterConfig
+                  );
                   setReceiptModal({
                     payload: printJob.payload,
-                    paperWidth: resolveEffectivePaperWidth(
-                      printJob.paperWidth,
-                      devicePrinterConfig
-                    ),
+                    paperWidth: slipWidth,
                     billId: null,
                   });
+                  void printReceiptDirect(printJob.payload, slipWidth, null);
+                } else {
+                  notify(
+                    `Return ${record.returnNumber} processed (${settings.currencySymbol} ${record.refundAmount.toLocaleString()} refunded${record.restockItems ? ', restocked to inventory' : ''}).`,
+                    'success'
+                  );
                 }
-                notify(
-                  `Return ${record.returnNumber} processed (${settings.currencySymbol} ${record.refundAmount.toLocaleString()} refunded${record.restockItems ? ', restocked to inventory' : ''}).`,
-                  'success'
-                );
               }}
               onInspectReturnSlip={(payload, paperWidth) =>
                 setReceiptModal({
@@ -842,7 +906,7 @@ export default function App() {
                   billId: bill.id,
                 })
               }
-              onQueuePrint={handleQueuePrintForBill}
+              onQueuePrint={handleDirectPrintForBill}
               onRefresh={loadWorkspaceData}
               onNotify={notify}
             />

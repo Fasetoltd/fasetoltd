@@ -28,6 +28,7 @@ import type {
   Product,
   StoreSettings,
 } from '../types/pos.ts';
+import { resolveEffectivePaperWidth, saveDevicePrinterConfig } from '../lib/thermalPrinter.ts';
 
 interface NewBillViewProps {
   products: Product[];
@@ -40,7 +41,13 @@ interface NewBillViewProps {
   onClearResumedHold: () => void;
   onSettingsUpdated: (settings: StoreSettings) => void;
   onCustomerCreated: (customer: Customer) => void;
-  onSaleCompleted: (bill: Bill, printJob: PrintJob | null, offline?: boolean) => void;
+  onSaleCompleted: (
+    bill: Bill,
+    printJob: PrintJob | null,
+    offline?: boolean,
+    shouldAutoPrint?: boolean,
+    paperWidth?: PaperWidth
+  ) => void;
   onHoldSaved: () => void;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
@@ -116,7 +123,9 @@ export function NewBillView({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [paidAmountInput, setPaidAmountInput] = useState<string>('0');
   const [autoPrint, setAutoPrint] = useState(true);
-  const [paperWidth, setPaperWidth] = useState<PaperWidth>(settings.defaultPaperWidth);
+  const [paperWidth, setPaperWidth] = useState<PaperWidth>(() =>
+    resolveEffectivePaperWidth(settings.defaultPaperWidth)
+  );
   const [submitting, setSubmitting] = useState(false);
 
   const categories = useMemo(() => {
@@ -444,7 +453,7 @@ export function NewBillView({
       );
       setPaymentModalOpen(false);
       resetBill();
-      onSaleCompleted(res.bill, res.printJob, res.offline);
+      onSaleCompleted(res.bill, res.printJob, res.offline, autoPrint, paperWidth);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not complete bill.', 'error');
     } finally {
@@ -1181,14 +1190,17 @@ export function NewBillView({
                     onChange={(e) => setAutoPrint(e.target.checked)}
                     className="accent-[#6B1E33] w-4 h-4"
                   />
-                  <span>Queue Thermal Receipt</span>
+                  <span>Print Thermal Receipt</span>
                 </label>
                 <div className="inline-flex items-center gap-1 bg-[#FAF7F4] border border-[#E9DFD9] rounded-md p-0.5">
                   {(['58mm', '80mm'] as const).map((w) => (
                     <button
                       key={w}
                       type="button"
-                      onClick={() => setPaperWidth(w)}
+                      onClick={() => {
+                        setPaperWidth(w);
+                        saveDevicePrinterConfig({ paperWidthOverride: w });
+                      }}
                       className={`px-2 py-1 text-[11px] font-mono rounded cursor-pointer ${
                         paperWidth === w ? 'bg-[#6B1E33] text-white' : 'text-[#6E5A56]'
                       }`}
