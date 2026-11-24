@@ -10,6 +10,7 @@ import type { Product, StoreSettings } from '../types/pos.ts';
 interface ProductsViewProps {
   products: Product[];
   canManageProducts: boolean;
+  canViewWholesale: boolean;
   settings: StoreSettings;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
@@ -47,6 +48,7 @@ const EMPTY_FORM: ProductFormState = {
 export function ProductsView({
   products,
   canManageProducts,
+  canViewWholesale,
   settings,
   onRefresh,
   onNotify,
@@ -319,7 +321,7 @@ export function ProductsView({
                 <tr className="border-b border-[#E9DFD9] bg-[#FAF7F4] text-xs font-semibold text-[#6E5A56]">
                   <th className="py-3 px-4">Product & Variant</th>
                   <th className="py-3 px-4 text-right">Retail</th>
-                  <th className="py-3 px-4 text-right">Wholesale</th>
+                  {canViewWholesale && <th className="py-3 px-4 text-right">Wholesale</th>}
                   <th className="py-3 px-4 text-center">Stock</th>
                   {isAdmin && <th className="py-3 px-4 text-right">Actions</th>}
                 </tr>
@@ -338,9 +340,11 @@ export function ProductsView({
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-[#2B1D1B] whitespace-nowrap">
                         {cur} {p.retailPrice.toLocaleString()}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#6E5A56] whitespace-nowrap">
-                        {cur} {p.wholesalePrice.toLocaleString()}
-                      </td>
+                      {canViewWholesale && (
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-[#6E5A56] whitespace-nowrap">
+                          {cur} {p.wholesalePrice.toLocaleString()}
+                        </td>
+                      )}
                       <td className="py-3 px-4 text-center">
                         <div className="inline-flex items-center gap-1.5">
                           {isAdmin && (
@@ -558,18 +562,20 @@ export function ProductsView({
                   />
                 </label>
 
-                <label className="block">
-                  <span className="text-xs font-medium text-[#6E5A56]">Wholesale Price ({cur})</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    required
-                    value={form.wholesalePrice}
-                    onChange={(e) => setForm({ ...form, wholesalePrice: e.target.value })}
-                    className="mt-1 w-full h-11 px-3 rounded-lg border border-[#E9DFD9] font-mono tabular-nums text-sm focus:outline-none focus:border-[#6B1E33]"
-                  />
-                </label>
+                {canViewWholesale && (
+                  <label className="block">
+                    <span className="text-xs font-medium text-[#6E5A56]">Wholesale Price ({cur})</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      required
+                      value={form.wholesalePrice}
+                      onChange={(e) => setForm({ ...form, wholesalePrice: e.target.value })}
+                      className="mt-1 w-full h-11 px-3 rounded-lg border border-[#E9DFD9] font-mono tabular-nums text-sm focus:outline-none focus:border-[#6B1E33]"
+                    />
+                  </label>
+                )}
 
                 <label className="block">
                   <span className="text-xs font-medium text-[#6E5A56]">Cost Price ({cur})</span>

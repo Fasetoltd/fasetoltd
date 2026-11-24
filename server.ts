@@ -19,6 +19,8 @@ import { generateBridgeScript } from './server/bridgeTemplate.ts';
 import {
   ALL_PAGE_PERMISSIONS,
   SALESPERSON_DEFAULT_PERMISSIONS,
+  canViewWholesalePrice,
+  getAccountTier,
 } from './src/types/pos.ts';
 import type {
   AnalyticsReport,
@@ -45,6 +47,7 @@ import type {
   ReturnRecord,
   SalespersonOption,
   StoreSettings,
+  SwitchableAccount,
   UserRole,
 } from './src/types/pos.ts';
 
@@ -606,6 +609,97 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
   res.json({ user: req.authUser });
 });
 
+app.get('/api/auth/switch-accounts', requireAuth, (_req: AuthedRequest, res: Response) => {
+  const rows = db
+    .prepare(
+      'SELECT id, username, display_name, role, role_label FROM users WHERE active = 1 ORDER BY id ASC'
+    )
+    .all() as Record<string, unknown>[];
+
+  const tierRank: Record<'owner' | 'manager' | 'staff', number> = {
+    owner: 0,
+    manager: 1,
+    staff: 2,
+  };
+
+  const accounts: SwitchableAccount[] = rows
+    .map((row) => {
+      const role: UserRole = row.role === 'admin' ? 'admin' : 'salesperson';
+      const roleLabel =
+        String(row.role_label || '').trim() || (role === 'admin' ? 'Owner' : 'Staff');
+      const accountTier = getAccountTier({ role, roleLabel });
+      return {
+        id: Number(row.id),
+        username: String(row.username),
+        displayName: String(row.display_name),
+        role,
+        roleLabel,
+        accountTier,
+      };
+    })
+    .sort(
+      (a, b) =>
+        tierRank[a.accountTier] - tierRank[b.accountTier] ||
+        a.displayName.localeCompare(b.displayName)
+    );
+
+  res.json({ accounts });
+});
+
+app.post('/api/auth/switch', requireAuth, (req: AuthedRequest, res: Response) => {
+  const username = cleanStr(req.body?.username, 60).toLowerCase();
+  const password = String(req.body?.password ?? '');
+
+  if (!username || !password) {
+    res.status(400).json({ error: 'Account username and password are required.' });
+    return;
+  }
+
+  const envPasscode = getEnvAdminPasscode();
+  if (envPasscode.length > 0 && username === 'admin') {
+    if (!safeEqualString(password, envPasscode)) {
+      res.status(403).json({ error: 'Incorrect password for selected account.' });
+      return;
+    }
+    const adminRow = db
+      .prepare(
+        "SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE username = 'admin'"
+      )
+      .get() as Record<string, unknown> | undefined;
+    if (!adminRow) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    const targetUser = mapUser(adminRow);
+    const token = signSessionToken({
+      uid: targetUser.id,
+      username: targetUser.username,
+      role: targetUser.role,
+    });
+    res.json({ token, user: targetUser });
+    return;
+  }
+
+  const row = db
+    .prepare(
+      'SELECT id, username, display_name, password_hash, role, role_label, permissions_json, active, created_at FROM users WHERE username = ?'
+    )
+    .get(username) as Record<string, unknown> | undefined;
+
+  if (!row || Number(row.active) !== 1 || !verifyPassword(password, String(row.password_hash))) {
+    res.status(403).json({ error: 'Incorrect password for selected account.' });
+    return;
+  }
+
+  const targetUser = mapUser(row);
+  const token = signSessionToken({
+    uid: targetUser.id,
+    username: targetUser.username,
+    role: targetUser.role,
+  });
+  res.json({ token, user: targetUser });
+});
+
 // ============================================================================
 // STAFF / USERS ROUTES (STAFF PERMISSION OR ADMIN)
 // ============================================================================
@@ -892,9 +986,14 @@ app.get('/api/products', requireAuth, (req: AuthedRequest, res: Response) => {
     .all(...params) as Record<string, unknown>[];
 
   const canSeeCost = hasPermission(req.authUser, 'manage-products') || hasPermission(req.authUser, 'dashboard');
+  const canSeeWholesale = canViewWholesalePrice(req.authUser);
   const products = rows.map((row) => {
     const mapped = mapProduct(row);
-    return canSeeCost ? mapped : { ...mapped, costPrice: 0 };
+    return {
+      ...mapped,
+      costPrice: canSeeCost ? mapped.costPrice : 0,
+      wholesalePrice: canSeeWholesale ? mapped.wholesalePrice : 0,
+    };
   });
 
   res.json({ products });
@@ -1133,11 +1232,13 @@ app.get('/api/customers', requireAuth, (req: Request, res: Response) => {
   res.json({ customers: rows.map(mapCustomer) });
 });
 
-app.post('/api/customers', requireAuth, requireAnyPermission(['customers', 'new-sale']), (req: Request, res: Response) => {
+app.post('/api/customers', requireAuth, requireAnyPermission(['customers', 'new-sale']), (req: AuthedRequest, res: Response) => {
   const name = cleanStr(req.body?.name, 100);
   const phone = cleanStr(req.body?.phone, 40);
   const address = cleanStr(req.body?.address, 180);
-  const customerType: PriceTier = req.body?.customerType === 'wholesale' ? 'wholesale' : 'retail';
+  const allowWholesale = canViewWholesalePrice(req.authUser);
+  const customerType: PriceTier =
+    allowWholesale && req.body?.customerType === 'wholesale' ? 'wholesale' : 'retail';
 
   if (!name) {
     res.status(400).json({ error: 'Customer name is required.' });
@@ -1288,11 +1389,13 @@ app.post('/api/bills', requireAuth, (req: AuthedRequest, res: Response) => {
   const normalizedItems: Array<Omit<BillItem, 'id'> & { costPrice: number }> = [];
   let subTotal = 0;
 
+  const allowWholesale = canViewWholesalePrice(req.authUser);
   for (const raw of rawItems) {
     const productId = Number(raw?.productId);
     const qty = Math.floor(cleanNum(raw?.qty, 0));
     const unitPrice = cleanNum(raw?.unitPrice, 0);
-    const priceTier: PriceTier = raw?.priceTier === 'wholesale' ? 'wholesale' : 'retail';
+    const priceTier: PriceTier =
+      allowWholesale && raw?.priceTier === 'wholesale' ? 'wholesale' : 'retail';
     const packed = Boolean(raw?.packed);
 
     if (!Number.isInteger(productId) || productId <= 0 || qty <= 0) {

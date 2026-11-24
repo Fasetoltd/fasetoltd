@@ -35,6 +35,7 @@ interface NewBillViewProps {
   customers: Customer[];
   settings: StoreSettings;
   isOwner: boolean;
+  canViewWholesale: boolean;
   cashierId: number;
   cashierName: string;
   resumedHoldBill: Bill | null;
@@ -57,6 +58,7 @@ export function NewBillView({
   customers,
   settings,
   isOwner,
+  canViewWholesale,
   cashierId,
   cashierName,
   resumedHoldBill,
@@ -87,15 +89,26 @@ export function NewBillView({
   // Barcode Scanner State (visible only when Owner enables barcodeScannerEnabled)
   const [barcodeInput, setBarcodeInput] = useState('');
   const [scanTier, setScanTier] = useState<PriceTier>(
-    selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail'
+    canViewWholesale && selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail'
   );
   const [scanFeedback, setScanFeedback] = useState<{ msg: string; tone: 'success' | 'error' } | null>(null);
   const [togglingScanner, setTogglingScanner] = useState(false);
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setScanTier(selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail');
-  }, [selectedCustomer]);
+    setScanTier(
+      canViewWholesale && selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail'
+    );
+  }, [selectedCustomer, canViewWholesale]);
+
+  useEffect(() => {
+    if (!canViewWholesale) {
+      setScanTier('retail');
+      setPickTier('retail');
+      setNewCustType('retail');
+      setPickingProduct(null);
+    }
+  }, [canViewWholesale]);
 
   useEffect(() => {
     if (settings.barcodeScannerEnabled) {
@@ -171,7 +184,8 @@ export function NewBillView({
   const creditAmount = Number(Math.max(0, grandTotal - parsedPaidAmount).toFixed(2));
 
   function openAddToBill(product: Product) {
-    const defaultTier: PriceTier = selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail';
+    const defaultTier: PriceTier =
+      canViewWholesale && selectedCustomer?.customerType === 'wholesale' ? 'wholesale' : 'retail';
     setPickingProduct(product);
     setPickTier(defaultTier);
     setPickPrice(String(defaultTier === 'wholesale' ? product.wholesalePrice : product.retailPrice));
@@ -180,8 +194,11 @@ export function NewBillView({
 
   function handleTierChange(nextTier: PriceTier) {
     if (!pickingProduct) return;
-    setPickTier(nextTier);
-    setPickPrice(String(nextTier === 'wholesale' ? pickingProduct.wholesalePrice : pickingProduct.retailPrice));
+    const resolvedTier: PriceTier = canViewWholesale ? nextTier : 'retail';
+    setPickTier(resolvedTier);
+    setPickPrice(
+      String(resolvedTier === 'wholesale' ? pickingProduct.wholesalePrice : pickingProduct.retailPrice)
+    );
   }
 
   function confirmAddToBill(e: React.FormEvent) {
@@ -258,7 +275,7 @@ export function NewBillView({
       return;
     }
 
-    const tier: PriceTier = scanTier;
+    const tier: PriceTier = canViewWholesale ? scanTier : 'retail';
     const unitPrice = tier === 'wholesale' ? matched.wholesalePrice : matched.retailPrice;
     const currentInCartQty = items
       .filter((it) => it.productId === matched.id)
@@ -469,7 +486,7 @@ export function NewBillView({
         name: newCustName.trim(),
         phone: newCustPhone.trim(),
         address: newCustAddress.trim(),
-        customerType: newCustType,
+        customerType: canViewWholesale ? newCustType : 'retail',
       });
       onCustomerCreated(res.customer);
       setSelectedCustomer(res.customer);
@@ -546,20 +563,22 @@ export function NewBillView({
                   />
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <div className="inline-flex items-center p-0.5 bg-white border border-[#E9DFD9] rounded-lg h-10">
-                    {(['retail', 'wholesale'] as const).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => setScanTier(t)}
-                        className={`px-2.5 h-8 rounded-md text-[11px] font-semibold capitalize cursor-pointer ${
-                          scanTier === t ? 'bg-[#6B1E33] text-white' : 'text-[#6E5A56] hover:text-[#2B1D1B]'
-                        }`}
-                      >
-                        {t === 'retail' ? 'RT' : 'WS'}
-                      </button>
-                    ))}
-                  </div>
+                  {canViewWholesale && (
+                    <div className="inline-flex items-center p-0.5 bg-white border border-[#E9DFD9] rounded-lg h-10">
+                      {(['retail', 'wholesale'] as const).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => setScanTier(t)}
+                          className={`px-2.5 h-8 rounded-md text-[11px] font-semibold capitalize cursor-pointer ${
+                            scanTier === t ? 'bg-[#6B1E33] text-white' : 'text-[#6E5A56] hover:text-[#2B1D1B]'
+                          }`}
+                        >
+                          {t === 'retail' ? 'RT' : 'WS'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <button
                     type="submit"
                     className="h-10 px-3.5 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
@@ -668,9 +687,11 @@ export function NewBillView({
                     <div className="text-sm font-semibold text-[#2B1D1B]">
                       {cur} {p.retailPrice.toLocaleString()}
                     </div>
-                    <div className="text-[11px] text-[#6E5A56]">
-                      WS {cur} {p.wholesalePrice.toLocaleString()}
-                    </div>
+                    {canViewWholesale && (
+                      <div className="text-[11px] text-[#6E5A56]">
+                        WS {cur} {p.wholesalePrice.toLocaleString()}
+                      </div>
+                    )}
                   </div>
                 </button>
               );
@@ -692,7 +713,7 @@ export function NewBillView({
               className="text-sm font-semibold text-[#2B1D1B] hover:text-[#6B1E33] truncate block cursor-pointer"
             >
               {selectedCustomer ? selectedCustomer.name : 'Walking Customer'}
-              {selectedCustomer?.customerType === 'wholesale' ? ' · Wholesale' : ''}
+              {canViewWholesale && selectedCustomer?.customerType === 'wholesale' ? ' · Wholesale' : ''}
             </button>
           </div>
           {items.length > 0 && (
@@ -712,7 +733,9 @@ export function NewBillView({
             <div className="py-12 px-4 text-center">
               <p className="text-sm font-medium text-[#2B1D1B]">Bill is empty</p>
               <p className="text-xs text-[#6E5A56] mt-1">
-                Tap any product on the left to choose Retail or Wholesale rate and add it here.
+                {canViewWholesale
+                  ? 'Tap any product on the left to choose Retail or Wholesale rate and add it here.'
+                  : 'Tap any product on the left to add it to the bill.'}
               </p>
             </div>
           ) : (
@@ -876,31 +899,40 @@ export function NewBillView({
                 </div>
               </div>
 
-              {/* Retail / Wholesale Segmented Control */}
-              <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#FAF7F4] border border-[#E9DFD9] rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => handleTierChange('retail')}
-                  className={`h-10 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                    pickTier === 'retail'
-                      ? 'bg-[#6B1E33] text-white'
-                      : 'text-[#6E5A56] hover:text-[#2B1D1B]'
-                  }`}
-                >
-                  Retail ({cur} {pickingProduct.retailPrice.toLocaleString()})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleTierChange('wholesale')}
-                  className={`h-10 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                    pickTier === 'wholesale'
-                      ? 'bg-[#6B1E33] text-white'
-                      : 'text-[#6E5A56] hover:text-[#2B1D1B]'
-                  }`}
-                >
-                  Wholesale ({cur} {pickingProduct.wholesalePrice.toLocaleString()})
-                </button>
-              </div>
+              {/* Retail / Wholesale Segmented Control (Wholesale only for Manager & Owner) */}
+              {canViewWholesale ? (
+                <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#FAF7F4] border border-[#E9DFD9] rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => handleTierChange('retail')}
+                    className={`h-10 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                      pickTier === 'retail'
+                        ? 'bg-[#6B1E33] text-white'
+                        : 'text-[#6E5A56] hover:text-[#2B1D1B]'
+                    }`}
+                  >
+                    Retail ({cur} {pickingProduct.retailPrice.toLocaleString()})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleTierChange('wholesale')}
+                    className={`h-10 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                      pickTier === 'wholesale'
+                        ? 'bg-[#6B1E33] text-white'
+                        : 'text-[#6E5A56] hover:text-[#2B1D1B]'
+                    }`}
+                  >
+                    Wholesale ({cur} {pickingProduct.wholesalePrice.toLocaleString()})
+                  </button>
+                </div>
+              ) : (
+                <div className="px-3.5 py-2.5 rounded-lg bg-[#FAF7F4] border border-[#E9DFD9] flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#6E5A56]">Retail Rate</span>
+                  <span className="font-mono tabular-nums font-semibold text-[#2B1D1B]">
+                    {cur} {pickingProduct.retailPrice.toLocaleString()}
+                  </span>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="block">
@@ -1000,22 +1032,24 @@ export function NewBillView({
                     className="mt-1 w-full h-11 px-3 rounded-lg border border-[#E9DFD9] text-sm focus:outline-none focus:border-[#6B1E33]"
                   />
                 </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(['retail', 'wholesale'] as const).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setNewCustType(t)}
-                      className={`h-10 rounded-lg border text-xs font-semibold capitalize cursor-pointer ${
-                        newCustType === t
-                          ? 'bg-[#6B1E33] text-white border-[#6B1E33]'
-                          : 'bg-[#FAF7F4] text-[#6E5A56] border-[#E9DFD9]'
-                      }`}
-                    >
-                      {t} Customer
-                    </button>
-                  ))}
-                </div>
+                {canViewWholesale && (
+                  <div className="grid grid-cols-2 gap-2">
+                    {(['retail', 'wholesale'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setNewCustType(t)}
+                        className={`h-10 rounded-lg border text-xs font-semibold capitalize cursor-pointer ${
+                          newCustType === t
+                            ? 'bg-[#6B1E33] text-white border-[#6B1E33]'
+                            : 'bg-[#FAF7F4] text-[#6E5A56] border-[#E9DFD9]'
+                        }`}
+                      >
+                        {t} Customer
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="flex gap-2 pt-2">
                   <button
                     type="button"
@@ -1077,7 +1111,11 @@ export function NewBillView({
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-[#2B1D1B] truncate">{c.name}</div>
                         <div className="text-xs text-[#6E5A56]">
-                          {c.customerType === 'wholesale' ? 'Wholesale' : 'Retail'}
+                          {canViewWholesale
+                            ? c.customerType === 'wholesale'
+                              ? 'Wholesale'
+                              : 'Retail'
+                            : 'Customer'}
                           {c.phone ? ` · ${c.phone}` : ''}
                           {c.creditBalance > 0
                             ? ` · Due ${cur} ${c.creditBalance.toLocaleString()}`

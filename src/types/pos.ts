@@ -138,6 +138,8 @@ export const PAGE_PERMISSION_CATALOG: readonly PagePermissionMeta[] = [
   },
 ] as const;
 
+export type AccountTier = 'owner' | 'manager' | 'staff';
+
 export interface AuthUser {
   id: number;
   username: string;
@@ -147,6 +149,39 @@ export interface AuthUser {
   permissions: PagePermission[];
   active: boolean;
   createdAt: string;
+}
+
+export interface SwitchableAccount {
+  id: number;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  roleLabel: string;
+  accountTier: AccountTier;
+}
+
+export function getAccountTier(
+  user: Pick<AuthUser, 'role' | 'roleLabel'> | null | undefined
+): AccountTier {
+  if (!user) return 'staff';
+  if (user.role === 'admin') return 'owner';
+  const label = String(user.roleLabel || '').toLowerCase();
+  if (label.includes('owner') || label.includes('admin')) return 'owner';
+  if (label.includes('manager')) return 'manager';
+  return 'staff';
+}
+
+export function getAccountTierLabel(tier: AccountTier): string {
+  if (tier === 'owner') return 'Owner';
+  if (tier === 'manager') return 'Manager';
+  return 'Staff';
+}
+
+export function canViewWholesalePrice(
+  user: Pick<AuthUser, 'role' | 'roleLabel'> | null | undefined
+): boolean {
+  const tier = getAccountTier(user);
+  return tier === 'owner' || tier === 'manager';
 }
 
 export interface SalespersonOption {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   BarChart3,
   Bluetooth,
   BluetoothConnected,
@@ -62,7 +63,13 @@ import { PrinterAndHostingView } from './components/PrinterAndHostingView.tsx';
 import { ThermalReceipt } from './components/ThermalReceipt.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
-import { VELVORA_LOGO_PATH } from './types/pos.ts';
+import { SwitchAccountModal } from './components/SwitchAccountModal.tsx';
+import {
+  VELVORA_LOGO_PATH,
+  canViewWholesalePrice,
+  getAccountTier,
+  getAccountTierLabel,
+} from './types/pos.ts';
 import type {
   AuthUser,
   Bill,
@@ -107,7 +114,8 @@ const TAB_ORDER: NavTab[] = [
 ];
 
 function resolveDefaultTab(u: AuthUser): NavTab {
-  if (hasPerm(u, 'dashboard') && u.role === 'admin') return 'dashboard';
+  const tier = getAccountTier(u);
+  if (hasPerm(u, 'dashboard') && (tier === 'owner' || tier === 'manager')) return 'dashboard';
   if (hasPerm(u, 'new-sale')) return 'new-sale';
   for (const tab of TAB_ORDER) {
     if (hasPerm(u, tab)) return tab;
@@ -142,6 +150,8 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [switchAccountOpen, setSwitchAccountOpen] = useState(false);
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
 
   // Core App Data
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
@@ -471,10 +481,41 @@ export default function App() {
     });
   }
 
-  function handleLogout() {
+  function handleAccountSwitched(token: string, nextUser: AuthUser) {
+    setAuthToken(token);
+    setUser(nextUser);
+    setResumedHoldBill(null);
+    setReceiptModal(null);
+    setMobileMenuOpen(false);
+    setSwitchAccountOpen(false);
+    setSignOutConfirmOpen(false);
+    setActiveTab(resolveDefaultTab(nextUser));
+
+    if (!canViewWholesalePrice(nextUser)) {
+      setProducts((prev) => prev.map((p) => ({ ...p, wholesalePrice: 0, costPrice: 0 })));
+    }
+
+    void loadWorkspaceData(true);
+
+    const tierLabel = getAccountTierLabel(getAccountTier(nextUser));
+    notify(
+      `Switched to ${nextUser.displayName} (${tierLabel}) — printer & settings kept active.`,
+      'success'
+    );
+  }
+
+  function requestSignOut() {
+    setMobileMenuOpen(false);
+    setSignOutConfirmOpen(true);
+  }
+
+  function confirmSignOut() {
+    setSignOutConfirmOpen(false);
+    setSwitchAccountOpen(false);
     setAuthToken(null);
     setUser(null);
     setResumedHoldBill(null);
+    setReceiptModal(null);
     setMobileMenuOpen(false);
   }
 
@@ -556,6 +597,8 @@ export default function App() {
   const canStaff = hasPerm(user, 'staff');
   const canAuditLog = hasPerm(user, 'audit-log');
   const canPrinter = hasPerm(user, 'printer');
+  const canViewWholesale = canViewWholesalePrice(user);
+  const activeTierLabel = getAccountTierLabel(getAccountTier(user));
 
   const holdCount = bills.filter((b) => b.status === 'hold').length;
   const pendingPrintCount = printJobs.filter((j) => j.status === 'pending' || j.status === 'printing').length;
@@ -661,14 +704,24 @@ export default function App() {
             </div>
           </div>
           <PWAInstallButton variant="sidebar" />
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="w-full h-10 px-3 rounded-lg border border-[#E9DFD9] hover:bg-[#FAF7F4] text-xs font-semibold text-[#6E5A56] hover:text-[#B91C1C] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
-          </button>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => setSwitchAccountOpen(true)}
+              className="w-full h-10 px-3 rounded-lg border border-[#6B1E33]/35 bg-[#F8EFF1]/70 hover:bg-[#F8EFF1] text-xs font-semibold text-[#6B1E33] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              <span>Switch Account</span>
+            </button>
+            <button
+              type="button"
+              onClick={requestSignOut}
+              className="w-full h-10 px-3 rounded-lg border border-[#E9DFD9] hover:bg-[#FAF7F4] text-xs font-semibold text-[#6E5A56] hover:text-[#B91C1C] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -740,6 +793,15 @@ export default function App() {
                 </span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setSwitchAccountOpen(true)}
+              title={`Switch Account (Current: ${user.displayName} · ${activeTierLabel})`}
+              className="h-9 lg:h-10 px-2.5 lg:px-3 rounded-lg border border-[#E9DFD9] bg-white hover:border-[#6B1E33] hover:bg-[#F8EFF1]/50 text-xs font-semibold text-[#2B1D1B] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-[#6B1E33] shrink-0" />
+              <span className="hidden sm:inline">{activeTierLabel}</span>
+            </button>
             <PWAInstallButton variant="header" />
             {canNewSale && effectiveTab !== 'new-sale' && (
               <button
@@ -785,11 +847,12 @@ export default function App() {
 
           {effectiveTab === 'new-sale' && canNewSale && (
             <NewBillView
-              key={resumedHoldBill ? `hold-${resumedHoldBill.id}` : 'fresh-bill'}
+              key={`${user.id}-${resumedHoldBill ? `hold-${resumedHoldBill.id}` : 'fresh-bill'}`}
               products={products}
               customers={customers}
               settings={settings}
               isOwner={user.role === 'admin'}
+              canViewWholesale={canViewWholesale}
               cashierId={user.id}
               cashierName={user.displayName}
               resumedHoldBill={resumedHoldBill}
@@ -839,6 +902,7 @@ export default function App() {
             <ProductsView
               products={products}
               canManageProducts={canManageProducts}
+              canViewWholesale={canViewWholesale}
               settings={settings}
               onRefresh={loadWorkspaceData}
               onNotify={notify}
@@ -915,6 +979,7 @@ export default function App() {
           {effectiveTab === 'customers' && canCustomers && (
             <CustomersView
               customers={customers}
+              canViewWholesale={canViewWholesale}
               settings={settings}
               onRefresh={loadWorkspaceData}
               onNotify={notify}
@@ -1051,14 +1116,27 @@ export default function App() {
                 <div className="font-mono text-[#2B1D1B] mt-0.5">{settings.phone}</div>
               </div>
               <PWAInstallButton variant="sidebar" />
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="w-full h-10 rounded-lg border border-[#E9DFD9] text-[#B91C1C] font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Sign Out ({user.username})</span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setSwitchAccountOpen(true);
+                  }}
+                  className="w-full h-10 rounded-lg border border-[#6B1E33]/35 bg-[#F8EFF1]/70 text-[#6B1E33] font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-4 h-4" />
+                  <span>Switch Account</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={requestSignOut}
+                  className="w-full h-10 rounded-lg border border-[#E9DFD9] text-[#B91C1C] font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign Out ({user.username})</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1191,6 +1269,86 @@ export default function App() {
                     </span>
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SWITCH ACCOUNT MODAL (Preserves Printer & POS Settings) */}
+      <SwitchAccountModal
+        open={switchAccountOpen}
+        currentUser={user}
+        printerConnectedName={blePrinterState.connected ? blePrinterState.deviceName : null}
+        onClose={() => setSwitchAccountOpen(false)}
+        onSwitched={handleAccountSwitched}
+      />
+
+      {/* SIGN OUT RECONFIRMATION DIALOG */}
+      {signOutConfirmOpen && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="signout-confirm-title"
+          aria-describedby="signout-confirm-desc"
+          className="fixed inset-0 z-50 bg-[#2B1D1B]/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm bg-white border border-[#E9DFD9] rounded-2xl p-6 shadow-xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] border border-[#FECACA] flex items-center justify-center">
+                <LogOut className="w-5 h-5 text-[#B91C1C]" />
+              </div>
+              <button
+                type="button"
+                onClick={() => setSignOutConfirmOpen(false)}
+                aria-label="Close sign out confirmation"
+                className="w-8 h-8 flex items-center justify-center text-[#6E5A56] hover:text-[#2B1D1B] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <h3
+              id="signout-confirm-title"
+              className="mt-4 font-display text-2xl font-semibold text-[#2B1D1B]"
+            >
+              Sign Out or Switch Account?
+            </h3>
+            <p id="signout-confirm-desc" className="mt-2 text-xs text-[#6E5A56] leading-relaxed">
+              Do you want to sign out of VelVora POS completely, or switch between{' '}
+              <strong className="text-[#2B1D1B]">Owner, Manager, and Staff</strong> without
+              disturbing your Bluetooth printer and store settings?
+            </p>
+
+            <div className="mt-5 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSignOutConfirmOpen(false);
+                  setSwitchAccountOpen(true);
+                }}
+                className="w-full h-11 rounded-lg bg-[#6B1E33] hover:bg-[#541627] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ArrowLeftRight className="w-4 h-4" />
+                <span>Switch Account (Keep Printer Active)</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSignOutConfirmOpen(false)}
+                  className="h-10 rounded-lg border border-[#E9DFD9] hover:bg-[#FAF7F4] text-xs font-semibold text-[#6E5A56] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmSignOut}
+                  className="h-10 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Yes, Sign Out</span>
+                </button>
               </div>
             </div>
           </div>

@@ -93,7 +93,8 @@ export async function apiRequest<T>(
       res.status === 401 &&
       memoryToken &&
       !path.startsWith('/api/auth/login') &&
-      !path.startsWith('/api/auth/setup')
+      !path.startsWith('/api/auth/setup') &&
+      !path.startsWith('/api/auth/switch')
     ) {
       memoryToken = null;
       unauthorizedHandler?.();

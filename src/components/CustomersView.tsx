@@ -8,6 +8,7 @@ import type { Customer, PriceTier, StoreSettings } from '../types/pos.ts';
 
 interface CustomersViewProps {
   customers: Customer[];
+  canViewWholesale: boolean;
   settings: StoreSettings;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
@@ -15,6 +16,7 @@ interface CustomersViewProps {
 
 export function CustomersView({
   customers,
+  canViewWholesale,
   settings,
   onRefresh,
   onNotify,
@@ -56,7 +58,12 @@ export function CustomersView({
     e.preventDefault();
     setSaving(true);
     try {
-      const res = await createCustomerOfflineSafe({ name, phone, address, customerType });
+      const res = await createCustomerOfflineSafe({
+        name,
+        phone,
+        address,
+        customerType: canViewWholesale ? customerType : 'retail',
+      });
       setAddOpen(false);
       setName('');
       setPhone('');
@@ -160,7 +167,7 @@ export function CustomersView({
               <thead>
                 <tr className="border-b border-[#E9DFD9] bg-[#FAF7F4] text-xs font-semibold text-[#6E5A56]">
                   <th className="py-3 px-4">Customer</th>
-                  <th className="py-3 px-4">Tier</th>
+                  {canViewWholesale && <th className="py-3 px-4">Tier</th>}
                   <th className="py-3 px-4">Phone & Address</th>
                   <th className="py-3 px-4 text-right">Credit Balance</th>
                   <th className="py-3 px-4 text-right">Action</th>
@@ -170,7 +177,9 @@ export function CustomersView({
                 {filtered.map((c) => (
                   <tr key={c.id} className="hover:bg-[#FAF7F4]/60 transition-colors">
                     <td className="py-3 px-4 font-medium text-[#2B1D1B]">{c.name}</td>
-                    <td className="py-3 px-4 text-xs capitalize text-[#6E5A56]">{c.customerType}</td>
+                    {canViewWholesale && (
+                      <td className="py-3 px-4 text-xs capitalize text-[#6E5A56]">{c.customerType}</td>
+                    )}
                     <td className="py-3 px-4 text-xs text-[#6E5A56]">
                       <span className="font-mono text-[#2B1D1B]">{c.phone || '—'}</span>
                       {c.address ? ` · ${c.address}` : ''}
@@ -249,22 +258,24 @@ export function CustomersView({
                   className="mt-1 w-full h-11 px-3 rounded-lg border border-[#E9DFD9] text-sm focus:outline-none focus:border-[#6B1E33]"
                 />
               </label>
-              <div className="grid grid-cols-2 gap-2">
-                {(['retail', 'wholesale'] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setCustomerType(t)}
-                    className={`h-10 rounded-lg border text-xs font-semibold capitalize cursor-pointer ${
-                      customerType === t
-                        ? 'bg-[#6B1E33] text-white border-[#6B1E33]'
-                        : 'bg-[#FAF7F4] text-[#6E5A56] border-[#E9DFD9]'
-                    }`}
-                  >
-                    {t} Tier
-                  </button>
-                ))}
-              </div>
+              {canViewWholesale && (
+                <div className="grid grid-cols-2 gap-2">
+                  {(['retail', 'wholesale'] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setCustomerType(t)}
+                      className={`h-10 rounded-lg border text-xs font-semibold capitalize cursor-pointer ${
+                        customerType === t
+                          ? 'bg-[#6B1E33] text-white border-[#6B1E33]'
+                          : 'bg-[#FAF7F4] text-[#6E5A56] border-[#E9DFD9]'
+                      }`}
+                    >
+                      {t} Tier
+                    </button>
+                  ))}
+                </div>
+              )}
               <button
                 type="submit"
                 disabled={saving}

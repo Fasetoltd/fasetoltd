@@ -12,6 +12,8 @@ import { generateBridgeScript } from '../server/bridgeTemplate.ts';
 import {
   ALL_PAGE_PERMISSIONS,
   SALESPERSON_DEFAULT_PERMISSIONS,
+  canViewWholesalePrice,
+  getAccountTier,
 } from '../src/types/pos.ts';
 import type {
   AnalyticsReport,
@@ -38,6 +40,7 @@ import type {
   ReturnRecord,
   SalespersonOption,
   StoreSettings,
+  SwitchableAccount,
   UserRole,
 } from '../src/types/pos.ts';
 
@@ -918,6 +921,84 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     return respond({ user: authUser });
   }
 
+  if (method === 'GET' && path === '/api/auth/switch-accounts') {
+    const rows = await db
+      .prepare('SELECT id, username, display_name, role, role_label FROM users WHERE active = 1 ORDER BY id ASC')
+      .all();
+
+    const tierRank: Record<'owner' | 'manager' | 'staff', number> = {
+      owner: 0,
+      manager: 1,
+      staff: 2,
+    };
+
+    const accounts: SwitchableAccount[] = rows.results
+      .map((row) => {
+        const role: UserRole = row.role === 'admin' ? 'admin' : 'salesperson';
+        const roleLabel =
+          String(row.role_label || '').trim() || (role === 'admin' ? 'Owner' : 'Staff');
+        const accountTier = getAccountTier({ role, roleLabel });
+        return {
+          id: Number(row.id),
+          username: String(row.username),
+          displayName: String(row.display_name),
+          role,
+          roleLabel,
+          accountTier,
+        };
+      })
+      .sort(
+        (a, b) =>
+          tierRank[a.accountTier] - tierRank[b.accountTier] ||
+          a.displayName.localeCompare(b.displayName)
+      );
+
+    return respond({ accounts });
+  }
+
+  if (method === 'POST' && path === '/api/auth/switch') {
+    const body = await readBody(request);
+    const username = cleanStr(body.username, 60).toLowerCase();
+    const password = String(body.password ?? '');
+
+    if (!username || !password) {
+      return respond({ error: 'Account username and password are required.' }, 400);
+    }
+
+    const envPasscode = getEnvAdminPasscode(env);
+    if (envPasscode.length > 0 && username === 'admin') {
+      if (!safeEqualString(password, envPasscode)) {
+        return respond({ error: 'Incorrect password for selected account.' }, 403);
+      }
+      const adminRow = await db
+        .prepare("SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE username = 'admin'")
+        .first();
+      if (!adminRow) return respond({ error: 'Account not found.' }, 404);
+      const targetUser = mapUser(adminRow);
+      const token = await signSessionToken(
+        { uid: targetUser.id, username: targetUser.username, role: targetUser.role },
+        await resolveSessionSecret(env)
+      );
+      return respond({ token, user: targetUser });
+    }
+
+    const row = await db
+      .prepare('SELECT id, username, display_name, password_hash, role, role_label, permissions_json, active, created_at FROM users WHERE username = ?')
+      .bind(username)
+      .first();
+
+    if (!row || Number(row.active) !== 1 || !(await verifyPassword(password, String(row.password_hash)))) {
+      return respond({ error: 'Incorrect password for selected account.' }, 403);
+    }
+
+    const targetUser = mapUser(row);
+    const token = await signSessionToken(
+      { uid: targetUser.id, username: targetUser.username, role: targetUser.role },
+      await resolveSessionSecret(env)
+    );
+    return respond({ token, user: targetUser });
+  }
+
   // ==========================================================================
   // STAFF / USERS ROUTES
   // ==========================================================================
@@ -1193,9 +1274,14 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
       .all();
 
     const canSeeCost = hasPermission(authUser, 'manage-products') || hasPermission(authUser, 'dashboard');
+    const canSeeWholesale = canViewWholesalePrice(authUser);
     const products = rows.results.map((row) => {
       const mapped = mapProduct(row);
-      return canSeeCost ? mapped : { ...mapped, costPrice: 0 };
+      return {
+        ...mapped,
+        costPrice: canSeeCost ? mapped.costPrice : 0,
+        wholesalePrice: canSeeWholesale ? mapped.wholesalePrice : 0,
+      };
     });
     return respond({ products });
   }
@@ -1429,7 +1515,9 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     const name = cleanStr(body.name, 100);
     const phone = cleanStr(body.phone, 40);
     const address = cleanStr(body.address, 180);
-    const customerType: PriceTier = body.customerType === 'wholesale' ? 'wholesale' : 'retail';
+    const allowWholesale = canViewWholesalePrice(authUser);
+    const customerType: PriceTier =
+      allowWholesale && body.customerType === 'wholesale' ? 'wholesale' : 'retail';
     if (!name) return respond({ error: 'Customer name is required.' }, 400);
 
     const info = await db
@@ -1569,12 +1657,14 @@ async function handleApi(request: Request, env: Env, corsHeaders: Record<string,
     const normalizedItems: Array<Omit<BillItem, 'id'> & { costPrice: number }> = [];
     let subTotal = 0;
 
+    const allowWholesale = canViewWholesalePrice(authUser);
     for (const raw of rawItems) {
       const rec = raw as Record<string, unknown>;
       const productId = Number(rec?.productId);
       const qty = Math.floor(cleanNum(rec?.qty, 0));
       const unitPrice = cleanNum(rec?.unitPrice, 0);
-      const priceTier: PriceTier = rec?.priceTier === 'wholesale' ? 'wholesale' : 'retail';
+      const priceTier: PriceTier =
+        allowWholesale && rec?.priceTier === 'wholesale' ? 'wholesale' : 'retail';
       const packed = Boolean(rec?.packed);
 
       if (!Number.isInteger(productId) || productId <= 0 || qty <= 0) {
