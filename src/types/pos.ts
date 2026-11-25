@@ -140,6 +140,9 @@ export const PAGE_PERMISSION_CATALOG: readonly PagePermissionMeta[] = [
 
 export type AccountTier = 'owner' | 'manager' | 'staff';
 
+export type EmploymentStatus = 'active' | 'resigned';
+export type SalaryPaymentMethod = 'cash' | 'bank';
+
 export interface AuthUser {
   id: number;
   username: string;
@@ -148,7 +151,72 @@ export interface AuthUser {
   roleLabel: string;
   permissions: PagePermission[];
   active: boolean;
+  baseSalary: number;
+  commissionRate: number;
+  employmentStatus: EmploymentStatus;
+  resignedAt: string | null;
   createdAt: string;
+}
+
+export interface PayrollEmployeeSummary {
+  userId: number;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  roleLabel: string;
+  active: boolean;
+  employmentStatus: EmploymentStatus;
+  resignedAt: string | null;
+  baseSalary: number;
+  commissionRate: number;
+  periodFrom: string;
+  periodTo: string;
+  billsCount: number;
+  grossSales: number;
+  returnsAmount: number;
+  netSales: number;
+  commissionEarned: number;
+  estimatedTotalPayable: number;
+  releasedCountInPeriod: number;
+  lastReleasedAt: string | null;
+}
+
+export interface SalaryRecord {
+  id: number;
+  slipNumber: string;
+  userId: number | null;
+  employeeName: string;
+  employeeUsername: string;
+  employeeRoleLabel: string;
+  employeeStatus: EmploymentStatus;
+  payPeriodLabel: string;
+  periodFrom: string;
+  periodTo: string;
+  baseSalary: number;
+  billsCount: number;
+  grossSales: number;
+  returnsAmount: number;
+  netSales: number;
+  commissionRate: number;
+  commissionEarned: number;
+  bonus: number;
+  deductions: number;
+  netPayable: number;
+  paymentMethod: SalaryPaymentMethod;
+  notes: string;
+  releasedById: number | null;
+  releasedByName: string;
+  releasedAt: string;
+}
+
+export interface PayrollEmployeeOption {
+  key: string;
+  userId: number | null;
+  employeeName: string;
+  employeeUsername: string;
+  employeeRoleLabel: string;
+  employeeStatus: EmploymentStatus;
+  recordCount: number;
 }
 
 export interface SwitchableAccount {
@@ -435,7 +503,9 @@ export type AuditLogAction =
   | 'credit_settled'
   | 'staff_created'
   | 'staff_updated'
+  | 'staff_resigned'
   | 'staff_deleted'
+  | 'salary_released'
   | 'settings_updated';
 
 export interface AuditLogEntry {

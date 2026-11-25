@@ -618,7 +618,7 @@ export default function App() {
     { id: 'hold', label: 'Hold Bills', shortLabel: 'Hold', icon: Clock, allowed: canHold, count: holdCount },
     { id: 'history', label: 'Bill History', shortLabel: 'History', icon: History, allowed: canHistory },
     { id: 'customers', label: 'Customers & Credit', shortLabel: 'Clients', icon: Users, allowed: canCustomers },
-    { id: 'staff', label: 'Staff Accounts', shortLabel: 'Staff', icon: UserCog, allowed: canStaff },
+    { id: 'staff', label: 'Staff & Payroll', shortLabel: 'Staff', icon: UserCog, allowed: canStaff },
     { id: 'audit-log', label: 'Audit Log', shortLabel: 'Audit', icon: ShieldCheck, allowed: canAuditLog },
     {
       id: 'printer',
@@ -989,6 +989,7 @@ export default function App() {
           {effectiveTab === 'staff' && canStaff && (
             <StaffView
               currentUser={user}
+              settings={settings}
               onCurrentUserUpdated={setUser}
               onNotify={notify}
             />

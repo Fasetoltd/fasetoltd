@@ -1,7 +1,12 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { VELVORA_LOGO_PATH } from '../types/pos.ts';
-import type { AnalyticsReport, StoreSettings } from '../types/pos.ts';
+import type { AnalyticsReport, ReceiptPayload, SalaryRecord, StoreSettings } from '../types/pos.ts';
+
+export interface GeneratedPdfResult {
+  blob: Blob;
+  fileName: string;
+}
 
 async function loadLogoAsPngDataUrl(): Promise<string | null> {
   try {
@@ -45,10 +50,10 @@ function formatMoney(currency: string, val: number): string {
   return `${currency} ${val.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 }
 
-export async function generateSalesReportPdf(
+async function createSalesReportPdfDoc(
   report: AnalyticsReport,
   settings: StoreSettings
-): Promise<void> {
+): Promise<{ doc: jsPDF; fileName: string }> {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const margin = 14;
@@ -383,5 +388,585 @@ export async function generateSalesReportPdf(
     report.from === report.to
       ? `VelVora-Sales-Report${staffSlug}-${report.from}.pdf`
       : `VelVora-Sales-Report${staffSlug}-${report.from}-to-${report.to}.pdf`;
+  return { doc, fileName };
+}
+
+export async function buildSalesReportPdfBlob(
+  report: AnalyticsReport,
+  settings: StoreSettings
+): Promise<GeneratedPdfResult> {
+  const { doc, fileName } = await createSalesReportPdfDoc(report, settings);
+  return { blob: doc.output('blob'), fileName };
+}
+
+export async function generateSalesReportPdf(
+  report: AnalyticsReport,
+  settings: StoreSettings
+): Promise<void> {
+  const { doc, fileName } = await createSalesReportPdfDoc(report, settings);
   doc.save(fileName);
+}
+
+async function createSalarySlipPdfDoc(
+  record: SalaryRecord,
+  settings: StoreSettings
+): Promise<{ doc: jsPDF; fileName: string }> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+  const currency = settings.currencySymbol || 'Rs.';
+
+  // Top burgundy & champagne gold brand header bar
+  doc.setFillColor(107, 30, 51); // #6B1E33
+  doc.rect(0, 0, pageWidth, 4.5, 'F');
+  doc.setFillColor(201, 169, 110); // #C9A96E
+  doc.rect(0, 4.5, pageWidth, 0.9, 'F');
+
+  // Official VelVora Site Logo
+  const logoPng = await loadLogoAsPngDataUrl();
+  let textStartX = margin;
+  if (logoPng) {
+    doc.addImage(logoPng, 'PNG', margin, 11.5, 18, 18);
+    textStartX = margin + 22;
+  }
+
+  // Store Brand & Address on Left
+  doc.setFont('times', 'bold');
+  doc.setFontSize(22);
+  doc.setTextColor(43, 29, 27); // #2B1D1B
+  doc.text(settings.storeName || 'VelVora', textStartX, 18.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.8);
+  doc.setTextColor(110, 90, 86); // #6E5A56
+  if (settings.tagline) {
+    doc.text(settings.tagline, textStartX, 23.2);
+  }
+  doc.setTextColor(43, 29, 27);
+  doc.text(
+    settings.address || 'Shop# 04 Rasheed Market, Quaid-e-Azam Road, Mailsi',
+    textStartX,
+    27.8
+  );
+  doc.text(`Contact: ${settings.phone || '+92 326 966 9432'}`, textStartX, 32.2);
+
+  // Right-side Salary Slip Title & Metadata
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.setTextColor(107, 30, 51);
+  doc.text('SALARY SLIP', pageWidth - margin, 17.5, { align: 'right' });
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(43, 29, 27);
+  doc.text(`Slip #: ${record.slipNumber}`, pageWidth - margin, 22.8, { align: 'right' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.6);
+  doc.setTextColor(110, 90, 86);
+  doc.text(`Pay Period: ${record.payPeriodLabel}`, pageWidth - margin, 27.3, { align: 'right' });
+  const releaseDateObj = new Date(record.releasedAt);
+  const formattedReleaseDate = Number.isNaN(releaseDateObj.getTime())
+    ? record.releasedAt
+    : releaseDateObj.toLocaleDateString([], {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+  doc.text(`Released On: ${formattedReleaseDate}`, pageWidth - margin, 31.8, { align: 'right' });
+
+  // Divider line
+  doc.setDrawColor(233, 223, 217);
+  doc.setLineWidth(0.45);
+  doc.line(margin, 37, pageWidth - margin, 37);
+
+  // Employee & Disbursement Details Card
+  const cardY = 42;
+  const cardH = 31;
+  doc.setFillColor(250, 247, 244); // #FAF7F4
+  doc.setDrawColor(233, 223, 217); // #E9DFD9
+  doc.setLineWidth(0.35);
+  doc.roundedRect(margin, cardY, contentWidth, cardH, 2.5, 2.5, 'FD');
+
+  const leftColX = margin + 4.5;
+  const leftValX = margin + 35;
+  const rightColX = margin + contentWidth / 2 + 4;
+  const rightValX = margin + contentWidth / 2 + 37;
+
+  doc.setFontSize(8.6);
+  const drawDetailRow = (
+    y: number,
+    lLabel: string,
+    lVal: string,
+    rLabel: string,
+    rVal: string,
+    rHighlight?: [number, number, number]
+  ) => {
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(110, 90, 86);
+    doc.text(lLabel, leftColX, y);
+    doc.text(rLabel, rightColX, y);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(43, 29, 27);
+    doc.text(lVal, leftValX, y);
+
+    if (rHighlight) {
+      doc.setTextColor(rHighlight[0], rHighlight[1], rHighlight[2]);
+    } else {
+      doc.setTextColor(43, 29, 27);
+    }
+    doc.text(rVal, rightValX, y);
+  };
+
+  drawDetailRow(
+    cardY + 8,
+    'Employee Name:',
+    record.employeeName,
+    'Pay Date Range:',
+    `${record.periodFrom} to ${record.periodTo}`
+  );
+  drawDetailRow(
+    cardY + 15.5,
+    'Username / ID:',
+    `@${record.employeeUsername}`,
+    'Payment Method:',
+    record.paymentMethod === 'bank' ? 'Bank Transfer' : 'Cash Counter'
+  );
+  drawDetailRow(
+    cardY + 23,
+    'Designation:',
+    record.employeeRoleLabel || 'Salesperson',
+    'Employment Status:',
+    record.employeeStatus === 'resigned' ? 'Resigned (Archived)' : 'Active Staff',
+    record.employeeStatus === 'resigned' ? [185, 28, 28] : [46, 125, 91]
+  );
+
+  // Sales & Commission Performance Table
+  let currentY = cardY + cardH + 9;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.2);
+  doc.setTextColor(43, 29, 27);
+  doc.text('Sales & Commission Performance', margin, currentY);
+
+  autoTable(doc, {
+    startY: currentY + 3,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [43, 29, 27],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8.2,
+    },
+    styles: {
+      fontSize: 8.4,
+      textColor: [43, 29, 27],
+      cellPadding: 2.8,
+      lineColor: [233, 223, 217],
+      lineWidth: 0.25,
+    },
+    head: [['Completed Bills', 'Gross Sales', 'Returns Deducted', 'Net Eligible Sales', 'Commission %', 'Commission Earned']],
+    body: [
+      [
+        String(record.billsCount),
+        formatMoney(currency, record.grossSales),
+        record.returnsAmount > 0 ? `-${formatMoney(currency, record.returnsAmount)}` : formatMoney(currency, 0),
+        formatMoney(currency, record.netSales),
+        `${record.commissionRate}%`,
+        formatMoney(currency, record.commissionEarned),
+      ],
+    ],
+    columnStyles: {
+      0: { halign: 'center' },
+      1: { halign: 'right' },
+      2: { halign: 'right' },
+      3: { halign: 'right', fontStyle: 'bold' },
+      4: { halign: 'center', fontStyle: 'bold' },
+      5: { halign: 'right', fontStyle: 'bold', textColor: [46, 125, 91] },
+    },
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  currentY = ((doc as any).lastAutoTable?.finalY ?? currentY + 24) + 10;
+
+  // Earnings & Deductions Breakdown Table
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.2);
+  doc.setTextColor(43, 29, 27);
+  doc.text('Salary & Commission Breakdown', margin, currentY);
+
+  const statementRows: Array<[string, string, string]> = [
+    [
+      'Base Salary',
+      `Fixed monthly salary for ${record.payPeriodLabel}`,
+      formatMoney(currency, record.baseSalary),
+    ],
+    [
+      'Sales Commission',
+      `${record.commissionRate}% commission on net sales of ${formatMoney(currency, record.netSales)}`,
+      formatMoney(currency, record.commissionEarned),
+    ],
+  ];
+
+  if (record.bonus > 0) {
+    statementRows.push([
+      'Bonus / Allowance',
+      'Additional incentive or allowance',
+      formatMoney(currency, record.bonus),
+    ]);
+  }
+
+  if (record.deductions > 0) {
+    statementRows.push([
+      'Deductions / Advance',
+      'Salary advance or adjustment deducted',
+      `-${formatMoney(currency, record.deductions)}`,
+    ]);
+  }
+
+  const netRowIndex = statementRows.length;
+  statementRows.push([
+    'NET SALARY PAID',
+    `Total disbursed via ${record.paymentMethod === 'bank' ? 'Bank Transfer' : 'Cash'}`,
+    formatMoney(currency, record.netPayable),
+  ]);
+
+  autoTable(doc, {
+    startY: currentY + 3,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [107, 30, 51],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8.6,
+    },
+    styles: {
+      fontSize: 8.8,
+      textColor: [43, 29, 27],
+      cellPadding: 3.4,
+      lineColor: [233, 223, 217],
+      lineWidth: 0.25,
+    },
+    alternateRowStyles: {
+      fillColor: [250, 247, 244],
+    },
+    head: [['Component', 'Description', 'Amount']],
+    body: statementRows,
+    columnStyles: {
+      0: { cellWidth: 46, fontStyle: 'bold' },
+      1: { cellWidth: 'auto' },
+      2: { cellWidth: 42, halign: 'right', fontStyle: 'bold' },
+    },
+    didParseCell: (hookData) => {
+      if (hookData.section === 'body') {
+        if (hookData.row.index === netRowIndex) {
+          hookData.cell.styles.fillColor = [248, 239, 241];
+          hookData.cell.styles.textColor = [107, 30, 51];
+          hookData.cell.styles.fontStyle = 'bold';
+          hookData.cell.styles.fontSize = 9.8;
+        } else if (
+          record.deductions > 0 &&
+          hookData.row.index === netRowIndex - 1 &&
+          hookData.column.index === 2
+        ) {
+          hookData.cell.styles.textColor = [185, 28, 28];
+        }
+      }
+    },
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  currentY = ((doc as any).lastAutoTable?.finalY ?? currentY + 48) + 8;
+
+  // Released By & Optional Remarks Box
+  if (record.notes.trim()) {
+    doc.setFillColor(250, 247, 244);
+    doc.setDrawColor(233, 223, 217);
+    doc.roundedRect(margin, currentY, contentWidth, 16, 2, 2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.2);
+    doc.setTextColor(107, 30, 51);
+    doc.text('REMARKS / NOTES', margin + 4, currentY + 5.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.4);
+    doc.setTextColor(43, 29, 27);
+    const wrapped = doc.splitTextToSize(record.notes.trim(), contentWidth - 8);
+    doc.text(wrapped.slice(0, 2), margin + 4, currentY + 10.8);
+    currentY += 22;
+  }
+
+  // Issued By Meta Line
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.4);
+  doc.setTextColor(110, 90, 86);
+  doc.text(
+    `Authorized & Released By: ${record.releasedByName || 'Store Admin'}  ·  Disbursement Date: ${formattedReleaseDate}`,
+    margin,
+    currentY + 2
+  );
+
+  // Signature Lines near bottom
+  const sigY = Math.max(currentY + 28, pageHeight - 44);
+  doc.setDrawColor(160, 145, 140);
+  doc.setLineWidth(0.35);
+  doc.line(margin, sigY, margin + 66, sigY);
+  doc.line(pageWidth - margin - 66, sigY, pageWidth - margin, sigY);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(43, 29, 27);
+  doc.text('Authorized Signature', margin, sigY + 5);
+  doc.text('Employee Signature', pageWidth - margin - 66, sigY + 5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.8);
+  doc.setTextColor(110, 90, 86);
+  doc.text(settings.storeName || 'VelVora', margin, sigY + 9.2);
+  doc.text(record.employeeName, pageWidth - margin - 66, sigY + 9.2);
+
+  // Footer
+  doc.setDrawColor(233, 223, 217);
+  doc.line(margin, pageHeight - 15, pageWidth - margin, pageHeight - 15);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.8);
+  doc.setTextColor(110, 90, 86);
+  doc.text(
+    `${settings.storeName} · ${settings.address} · Contact: ${settings.phone}`,
+    margin,
+    pageHeight - 9.5
+  );
+  doc.text(`Slip ${record.slipNumber}`, pageWidth - margin, pageHeight - 9.5, { align: 'right' });
+
+  const empSlug = record.employeeName
+    .replace(/[^a-z0-9]+/gi, '-')
+    .replace(/^-|-$/g, '');
+  const periodSlug = record.payPeriodLabel
+    .replace(/[^a-z0-9]+/gi, '-')
+    .replace(/^-|-$/g, '');
+  const fileName = `VelVora-Salary-Slip-${empSlug || record.employeeUsername}-${periodSlug || record.slipNumber}.pdf`;
+  return { doc, fileName };
+}
+
+export async function buildSalarySlipPdfBlob(
+  record: SalaryRecord,
+  settings: StoreSettings
+): Promise<GeneratedPdfResult> {
+  const { doc, fileName } = await createSalarySlipPdfDoc(record, settings);
+  return { blob: doc.output('blob'), fileName };
+}
+
+export async function generateSalarySlipPdf(
+  record: SalaryRecord,
+  settings: StoreSettings
+): Promise<void> {
+  const { doc, fileName } = await createSalarySlipPdfDoc(record, settings);
+  doc.save(fileName);
+}
+
+export async function buildReceiptPdfBlob(
+  payload: ReceiptPayload
+): Promise<GeneratedPdfResult> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a5' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 11;
+  const currency = payload.currencySymbol || 'Rs.';
+
+  // Top burgundy & champagne accent bar
+  doc.setFillColor(107, 30, 51);
+  doc.rect(0, 0, pageWidth, 3.8, 'F');
+  doc.setFillColor(201, 169, 110);
+  doc.rect(0, 3.8, pageWidth, 0.8, 'F');
+
+  // Official VelVora Logo
+  const logoPng = await loadLogoAsPngDataUrl();
+  let textStartX = margin;
+  if (logoPng) {
+    doc.addImage(logoPng, 'PNG', margin, 9, 14, 14);
+    textStartX = margin + 17.5;
+  }
+
+  doc.setFont('times', 'bold');
+  doc.setFontSize(18);
+  doc.setTextColor(43, 29, 27);
+  doc.text(payload.storeName || 'VelVora', textStartX, 14.8);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.8);
+  doc.setTextColor(110, 90, 86);
+  if (payload.tagline) {
+    doc.text(payload.tagline, textStartX, 18.8);
+  }
+  doc.setTextColor(43, 29, 27);
+  doc.text(payload.address || '', textStartX, 22.6);
+  doc.text(`Contact: ${payload.phone || ''}`, textStartX, 26.2);
+
+  // Right-side title & Bill #
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(107, 30, 51);
+  const titleText = payload.isReturnSlip
+    ? 'RETURN SLIP'
+    : payload.isDuplicate
+      ? 'DUPLICATE RECEIPT'
+      : 'SALES RECEIPT';
+  doc.text(titleText, pageWidth - margin, 14, { align: 'right' });
+
+  doc.setFontSize(8.5);
+  doc.setTextColor(43, 29, 27);
+  doc.text(payload.billNumber, pageWidth - margin, 18.8, { align: 'right' });
+
+  const dt = new Date(payload.createdAt);
+  const formattedDate = Number.isNaN(dt.getTime())
+    ? payload.createdAt
+    : dt.toLocaleString([], {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.setTextColor(110, 90, 86);
+  doc.text(formattedDate, pageWidth - margin, 22.8, { align: 'right' });
+  doc.text(`Pay: ${String(payload.paymentMethod).toUpperCase()}`, pageWidth - margin, 26.4, {
+    align: 'right',
+  });
+
+  // Divider
+  doc.setDrawColor(233, 223, 217);
+  doc.setLineWidth(0.35);
+  doc.line(margin, 29.8, pageWidth - margin, 29.8);
+
+  // Customer & Cashier Info Strip
+  doc.setFillColor(250, 247, 244);
+  doc.roundedRect(margin, 32.5, pageWidth - margin * 2, 13.5, 2, 2, 'FD');
+  doc.setFontSize(8);
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(110, 90, 86);
+  doc.text('Customer:', margin + 3.5, 38);
+  doc.text('Cashier:', margin + 3.5, 43);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(43, 29, 27);
+  doc.text(payload.customerName || 'Walking Customer', margin + 21, 38);
+  doc.text(payload.cashierName || 'Staff', margin + 21, 43);
+
+  if (payload.originalBillNumber) {
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(110, 90, 86);
+    doc.text(`Orig Bill: ${payload.originalBillNumber}`, pageWidth - margin - 3.5, 38, {
+      align: 'right',
+    });
+  }
+
+  // Items Table
+  autoTable(doc, {
+    startY: 49.5,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [107, 30, 51],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.6,
+    },
+    styles: {
+      fontSize: 7.5,
+      textColor: [43, 29, 27],
+      cellPadding: 2.2,
+      lineColor: [233, 223, 217],
+      lineWidth: 0.2,
+    },
+    alternateRowStyles: {
+      fillColor: [250, 247, 244],
+    },
+    head: [['Item', 'Size / Color', 'Qty', 'Rate', 'Total']],
+    body: payload.items.map((it) => [
+      `${it.name}\n${it.sku}`,
+      `${it.size || '-'} / ${it.color || '-'}`,
+      String(it.qty),
+      formatMoney(currency, it.unitPrice),
+      formatMoney(currency, it.lineTotal),
+    ]),
+    columnStyles: {
+      2: { halign: 'center', cellWidth: 11 },
+      3: { halign: 'right', cellWidth: 23 },
+      4: { halign: 'right', cellWidth: 25, fontStyle: 'bold' },
+    },
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let curY = ((doc as any).lastAutoTable?.finalY ?? 100) + 5;
+
+  // Totals Summary Table
+  const totalsBody: Array<[string, string]> = [
+    ['Sub Total', formatMoney(currency, payload.subTotal)],
+  ];
+  if (payload.discount > 0) {
+    totalsBody.push(['Discount', `-${formatMoney(currency, payload.discount)}`]);
+  }
+  if (payload.labour > 0) {
+    totalsBody.push(['Labour / Alterations', formatMoney(currency, payload.labour)]);
+  }
+  if (payload.tax > 0) {
+    totalsBody.push(['Tax', formatMoney(currency, payload.tax)]);
+  }
+  const grandIdx = totalsBody.length;
+  totalsBody.push([
+    payload.isReturnSlip ? 'TOTAL REFUND' : 'GRAND TOTAL',
+    formatMoney(currency, payload.grandTotal),
+  ]);
+  if (!payload.isReturnSlip) {
+    totalsBody.push(['Paid Amount', formatMoney(currency, payload.paidAmount)]);
+    if (payload.creditAmount > 0) {
+      totalsBody.push(['Credit Balance Due', formatMoney(currency, payload.creditAmount)]);
+    }
+  }
+
+  autoTable(doc, {
+    startY: curY,
+    margin: { left: pageWidth - margin - 66, right: margin },
+    theme: 'plain',
+    styles: {
+      fontSize: 8,
+      textColor: [43, 29, 27],
+      cellPadding: 1.6,
+    },
+    body: totalsBody,
+    columnStyles: {
+      0: { halign: 'left', textColor: [110, 90, 86] },
+      1: { halign: 'right', fontStyle: 'bold' },
+    },
+    didParseCell: (hookData) => {
+      if (hookData.section === 'body' && hookData.row.index === grandIdx) {
+        hookData.cell.styles.fillColor = [248, 239, 241];
+        hookData.cell.styles.textColor = [107, 30, 51];
+        hookData.cell.styles.fontStyle = 'bold';
+        hookData.cell.styles.fontSize = 9;
+      }
+    },
+  });
+
+  // Footer message
+  const footerY = pageHeight - 13;
+  doc.setDrawColor(233, 223, 217);
+  doc.line(margin, footerY - 3.5, pageWidth - margin, footerY - 3.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(110, 90, 86);
+  const footerWrapped = doc.splitTextToSize(
+    payload.receiptFooter || `Thank you for shopping at ${payload.storeName || 'VelVora'}.`,
+    pageWidth - margin * 2
+  );
+  doc.text(footerWrapped.slice(0, 2), pageWidth / 2, footerY, { align: 'center' });
+
+  const safeBill = payload.billNumber.replace(/[^a-z0-9-]+/gi, '-');
+  const fileName = `VelVora-${payload.isReturnSlip ? 'Return' : 'Receipt'}-${safeBill}.pdf`;
+  return { blob: doc.output('blob'), fileName };
 }

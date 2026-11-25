@@ -38,7 +38,8 @@ const ACTION_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'bill_cancelled', label: 'Cancelled Bills' },
   { value: 'credit_settled', label: 'Credit Settlements' },
   { value: 'product_updated', label: 'Price Updates' },
-  { value: 'staff', label: 'Staff & Permission Changes' },
+  { value: 'staff', label: 'Staff & Payroll Changes' },
+  { value: 'salary_released', label: 'Salary Releases' },
   { value: 'settings_updated', label: 'Store & Bridge Settings' },
 ];
 
@@ -60,8 +61,12 @@ function getActionMeta(action: string): { label: string; toneClass: string } {
       return { label: 'Staff Created', toneClass: 'text-[#2E7D5B]' };
     case 'staff_updated':
       return { label: 'Staff Updated', toneClass: 'text-[#6B1E33]' };
+    case 'staff_resigned':
+      return { label: 'Staff Resigned', toneClass: 'text-[#B45309]' };
     case 'staff_deleted':
       return { label: 'Staff Deleted', toneClass: 'text-[#B91C1C]' };
+    case 'salary_released':
+      return { label: 'Salary Released', toneClass: 'text-[#2E7D5B]' };
     case 'settings_updated':
       return { label: 'Settings Updated', toneClass: 'text-[#6E5A56]' };
     default:

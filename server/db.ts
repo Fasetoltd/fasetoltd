@@ -30,6 +30,10 @@ export function openDatabase(): Database.Database {
       role_label TEXT NOT NULL DEFAULT '',
       permissions_json TEXT NOT NULL DEFAULT '',
       active INTEGER NOT NULL DEFAULT 1,
+      base_salary REAL NOT NULL DEFAULT 0,
+      commission_rate REAL NOT NULL DEFAULT 0,
+      employment_status TEXT NOT NULL DEFAULT 'active',
+      resigned_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -187,6 +191,35 @@ export function openDatabase(): Database.Database {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS salary_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slip_number TEXT NOT NULL UNIQUE,
+      user_id INTEGER,
+      employee_name TEXT NOT NULL,
+      employee_username TEXT NOT NULL,
+      employee_role_label TEXT NOT NULL DEFAULT 'Salesperson',
+      employee_status TEXT NOT NULL DEFAULT 'active',
+      pay_period_label TEXT NOT NULL,
+      period_from TEXT NOT NULL,
+      period_to TEXT NOT NULL,
+      base_salary REAL NOT NULL DEFAULT 0,
+      bills_count INTEGER NOT NULL DEFAULT 0,
+      gross_sales REAL NOT NULL DEFAULT 0,
+      returns_amount REAL NOT NULL DEFAULT 0,
+      net_sales REAL NOT NULL DEFAULT 0,
+      commission_rate REAL NOT NULL DEFAULT 0,
+      commission_earned REAL NOT NULL DEFAULT 0,
+      bonus REAL NOT NULL DEFAULT 0,
+      deductions REAL NOT NULL DEFAULT 0,
+      net_payable REAL NOT NULL DEFAULT 0,
+      payment_method TEXT NOT NULL DEFAULT 'cash' CHECK (payment_method IN ('cash', 'bank')),
+      notes TEXT NOT NULL DEFAULT '',
+      released_by_id INTEGER,
+      released_by_name TEXT NOT NULL,
+      released_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_products_rack ON products(rack);
     CREATE INDEX IF NOT EXISTS idx_bills_created_at ON bills(created_at);
     CREATE INDEX IF NOT EXISTS idx_bills_status ON bills(status);
@@ -197,10 +230,17 @@ export function openDatabase(): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_username ON audit_logs(actor_username);
+    CREATE INDEX IF NOT EXISTS idx_salary_records_user_id ON salary_records(user_id);
+    CREATE INDEX IF NOT EXISTS idx_salary_records_username ON salary_records(employee_username);
+    CREATE INDEX IF NOT EXISTS idx_salary_records_released_at ON salary_records(released_at);
   `);
 
   ensureColumnExists(db, 'users', 'role_label', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'users', 'permissions_json', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'users', 'base_salary', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'users', 'commission_rate', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'users', 'employment_status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumnExists(db, 'users', 'resigned_at', 'TEXT');
   ensureColumnExists(db, 'bills', 'print_count', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'bill_items', 'cost_price', 'REAL NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'return_items', 'cost_price', 'REAL NOT NULL DEFAULT 0');

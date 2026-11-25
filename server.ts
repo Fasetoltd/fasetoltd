@@ -31,9 +31,12 @@ import type {
   BillItem,
   BillStatus,
   Customer,
+  EmploymentStatus,
   PagePermission,
   PaperWidth,
   PaymentMethod,
+  PayrollEmployeeOption,
+  PayrollEmployeeSummary,
   PriceTier,
   PrintJob,
   PrintJobStatus,
@@ -45,6 +48,8 @@ import type {
   ReturnLookupBill,
   ReturnLookupItem,
   ReturnRecord,
+  SalaryPaymentMethod,
+  SalaryRecord,
   SalespersonOption,
   StoreSettings,
   SwitchableAccount,
@@ -173,12 +178,30 @@ function mapAuditLog(row: Record<string, unknown>): AuditLogEntry {
   };
 }
 
+const USER_SELECT_COLS =
+  'id, username, display_name, role, role_label, permissions_json, active, base_salary, commission_rate, employment_status, resigned_at, created_at';
+
+function roundMoney(val: number): number {
+  return Math.round((Number.isFinite(val) ? val : 0) * 100) / 100;
+}
+
+function normalizeIsoTimestamp(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  return !s.includes('T') && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s)
+    ? `${s.replace(' ', 'T')}Z`
+    : s;
+}
+
 // ---- Row Mappers ----
 function mapUser(row: Record<string, unknown>): AuthUser {
   const role: UserRole = row.role === 'admin' ? 'admin' : 'salesperson';
   const storedLabel = String(row.role_label ?? '').trim();
   const roleLabel = storedLabel || (role === 'admin' ? 'Admin' : 'Salesperson');
   const permissions = parseStoredPermissions(role, row.permissions_json);
+  const employmentStatus: EmploymentStatus =
+    String(row.employment_status ?? 'active') === 'resigned' ? 'resigned' : 'active';
+  const resignedAtRaw = row.resigned_at ? normalizeIsoTimestamp(row.resigned_at) : null;
   return {
     id: Number(row.id),
     username: String(row.username),
@@ -186,9 +209,104 @@ function mapUser(row: Record<string, unknown>): AuthUser {
     role,
     roleLabel,
     permissions,
-    active: Number(row.active) === 1,
+    active: Number(row.active) === 1 && employmentStatus !== 'resigned',
+    baseSalary: roundMoney(Number(row.base_salary ?? 0)),
+    commissionRate: roundMoney(Number(row.commission_rate ?? 0)),
+    employmentStatus,
+    resignedAt: resignedAtRaw,
     createdAt: String(row.created_at),
   };
+}
+
+function mapSalaryRecord(row: Record<string, unknown>): SalaryRecord {
+  const status: EmploymentStatus =
+    String(row.employee_status ?? 'active') === 'resigned' ? 'resigned' : 'active';
+  const method: SalaryPaymentMethod =
+    String(row.payment_method ?? 'cash') === 'bank' ? 'bank' : 'cash';
+  return {
+    id: Number(row.id),
+    slipNumber: String(row.slip_number),
+    userId: row.user_id != null ? Number(row.user_id) : null,
+    employeeName: String(row.employee_name),
+    employeeUsername: String(row.employee_username),
+    employeeRoleLabel: String(row.employee_role_label ?? 'Salesperson'),
+    employeeStatus: status,
+    payPeriodLabel: String(row.pay_period_label),
+    periodFrom: String(row.period_from),
+    periodTo: String(row.period_to),
+    baseSalary: roundMoney(Number(row.base_salary ?? 0)),
+    billsCount: Number(row.bills_count ?? 0),
+    grossSales: roundMoney(Number(row.gross_sales ?? 0)),
+    returnsAmount: roundMoney(Number(row.returns_amount ?? 0)),
+    netSales: roundMoney(Number(row.net_sales ?? 0)),
+    commissionRate: roundMoney(Number(row.commission_rate ?? 0)),
+    commissionEarned: roundMoney(Number(row.commission_earned ?? 0)),
+    bonus: roundMoney(Number(row.bonus ?? 0)),
+    deductions: roundMoney(Number(row.deductions ?? 0)),
+    netPayable: roundMoney(Number(row.net_payable ?? 0)),
+    paymentMethod: method,
+    notes: String(row.notes ?? ''),
+    releasedById: row.released_by_id != null ? Number(row.released_by_id) : null,
+    releasedByName: String(row.released_by_name ?? ''),
+    releasedAt: normalizeIsoTimestamp(row.released_at),
+  };
+}
+
+function generateSalarySlipNumber(): string {
+  const now = new Date();
+  const yy = String(now.getFullYear()).slice(-2);
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const prefix = `SAL-${yy}${mm}${dd}`;
+  const countRow = db
+    .prepare('SELECT COUNT(*) as c FROM salary_records WHERE slip_number LIKE ?')
+    .get(`${prefix}-%`) as { c: number };
+  let seqNum = Number(countRow?.c ?? 0) + 1;
+  while (true) {
+    const candidate = `${prefix}-${String(seqNum).padStart(3, '0')}`;
+    const exists = db.prepare('SELECT id FROM salary_records WHERE slip_number = ?').get(candidate);
+    if (!exists) return candidate;
+    seqNum += 1;
+  }
+}
+
+function getDefaultPayPeriodRange(): { from: string; to: string } {
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  return { from: `${yyyy}-${mm}-01`, to: `${yyyy}-${mm}-${dd}` };
+}
+
+function computeEmployeePeriodSales(
+  userId: number,
+  from: string,
+  to: string
+): { billsCount: number; grossSales: number; returnsAmount: number; netSales: number } {
+  const salesRow = db
+    .prepare(
+      `SELECT COUNT(*) as bills_count, COALESCE(SUM(grand_total), 0) as gross_sales
+       FROM bills
+       WHERE created_by_id = ? AND status = 'completed'
+         AND date(created_at) >= date(?) AND date(created_at) <= date(?)`
+    )
+    .get(userId, from, to) as { bills_count: number; gross_sales: number } | undefined;
+
+  const returnRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(r.refund_amount), 0) as returns_amount
+       FROM returns r
+       JOIN bills b ON b.id = r.bill_id
+       WHERE b.created_by_id = ?
+         AND date(r.created_at) >= date(?) AND date(r.created_at) <= date(?)`
+    )
+    .get(userId, from, to) as { returns_amount: number } | undefined;
+
+  const billsCount = Number(salesRow?.bills_count ?? 0);
+  const grossSales = roundMoney(Number(salesRow?.gross_sales ?? 0));
+  const returnsAmount = roundMoney(Number(returnRow?.returns_amount ?? 0));
+  const netSales = roundMoney(Math.max(0, grossSales - returnsAmount));
+  return { billsCount, grossSales, returnsAmount, netSales };
 }
 
 function mapSettings(row: Record<string, unknown>): StoreSettings {
@@ -385,9 +503,9 @@ function resolveUserFromToken(token: string | null): AuthUser | null {
   const payload = verifySessionToken(token);
   if (!payload) return null;
   const row = db
-    .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
     .get(payload.uid) as Record<string, unknown> | undefined;
-  if (!row || Number(row.active) !== 1) return null;
+  if (!row || Number(row.active) !== 1 || String(row.employment_status ?? 'active') === 'resigned') return null;
   return mapUser(row);
 }
 
@@ -542,7 +660,7 @@ app.post('/api/auth/setup', (req: Request, res: Response) => {
       .run(username, displayName, passwordHash, JSON.stringify(ALL_PAGE_PERMISSIONS));
 
     const row = db
-      .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(info.lastInsertRowid) as Record<string, unknown>;
     const user = mapUser(row);
     const token = signSessionToken({ uid: user.id, username: user.username, role: user.role });
@@ -571,7 +689,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
       return;
     }
     let adminRow = db
-      .prepare("SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE username = 'admin'")
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE username = 'admin'`)
       .get() as Record<string, unknown> | undefined;
 
     if (!adminRow) {
@@ -582,7 +700,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
         )
         .run(hashPassword(envPasscode), JSON.stringify(ALL_PAGE_PERMISSIONS));
       adminRow = db
-        .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
+        .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
         .get(info.lastInsertRowid) as Record<string, unknown>;
     }
     const user = mapUser(adminRow);
@@ -592,10 +710,15 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   }
 
   const row = db
-    .prepare('SELECT id, username, display_name, password_hash, role, role_label, permissions_json, active, created_at FROM users WHERE username = ?')
+    .prepare(`SELECT ${USER_SELECT_COLS}, password_hash FROM users WHERE username = ?`)
     .get(username) as Record<string, unknown> | undefined;
 
-  if (!row || Number(row.active) !== 1 || !verifyPassword(password, String(row.password_hash))) {
+  if (
+    !row ||
+    Number(row.active) !== 1 ||
+    String(row.employment_status ?? 'active') === 'resigned' ||
+    !verifyPassword(password, String(row.password_hash))
+  ) {
     res.status(401).json({ error: 'Invalid username or password.' });
     return;
   }
@@ -612,7 +735,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
 app.get('/api/auth/switch-accounts', requireAuth, (_req: AuthedRequest, res: Response) => {
   const rows = db
     .prepare(
-      'SELECT id, username, display_name, role, role_label FROM users WHERE active = 1 ORDER BY id ASC'
+      "SELECT id, username, display_name, role, role_label FROM users WHERE active = 1 AND employment_status != 'resigned' ORDER BY id ASC"
     )
     .all() as Record<string, unknown>[];
 
@@ -662,9 +785,7 @@ app.post('/api/auth/switch', requireAuth, (req: AuthedRequest, res: Response) =>
       return;
     }
     const adminRow = db
-      .prepare(
-        "SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE username = 'admin'"
-      )
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE username = 'admin'`)
       .get() as Record<string, unknown> | undefined;
     if (!adminRow) {
       res.status(404).json({ error: 'Account not found.' });
@@ -681,12 +802,15 @@ app.post('/api/auth/switch', requireAuth, (req: AuthedRequest, res: Response) =>
   }
 
   const row = db
-    .prepare(
-      'SELECT id, username, display_name, password_hash, role, role_label, permissions_json, active, created_at FROM users WHERE username = ?'
-    )
+    .prepare(`SELECT ${USER_SELECT_COLS}, password_hash FROM users WHERE username = ?`)
     .get(username) as Record<string, unknown> | undefined;
 
-  if (!row || Number(row.active) !== 1 || !verifyPassword(password, String(row.password_hash))) {
+  if (
+    !row ||
+    Number(row.active) !== 1 ||
+    String(row.employment_status ?? 'active') === 'resigned' ||
+    !verifyPassword(password, String(row.password_hash))
+  ) {
     res.status(403).json({ error: 'Incorrect password for selected account.' });
     return;
   }
@@ -706,7 +830,7 @@ app.post('/api/auth/switch', requireAuth, (req: AuthedRequest, res: Response) =>
 
 app.get('/api/users', requireAuth, requirePermission('staff'), (_req: Request, res: Response) => {
   const rows = db
-    .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users ORDER BY id ASC')
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users ORDER BY CASE WHEN employment_status = 'resigned' THEN 1 ELSE 0 END ASC, id ASC`)
     .all() as Record<string, unknown>[];
   res.json({ users: rows.map(mapUser) });
 });
@@ -718,6 +842,8 @@ app.post('/api/users', requireAuth, requirePermission('staff'), (req: AuthedRequ
   const password = String(req.body?.password ?? '');
   const requestedRole: UserRole = req.body?.role === 'admin' ? 'admin' : 'salesperson';
   const requestedLabel = cleanStr(req.body?.roleLabel, 40);
+  const baseSalary = roundMoney(cleanNum(req.body?.baseSalary, 0));
+  const commissionRate = roundMoney(Math.min(100, cleanNum(req.body?.commissionRate, 0)));
 
   // Only full Admins can create Admin accounts
   if (requestedRole === 'admin' && actor.role !== 'admin') {
@@ -762,13 +888,24 @@ app.post('/api/users', requireAuth, requirePermission('staff'), (req: AuthedRequ
   try {
     const info = db
       .prepare(
-        `INSERT INTO users (username, display_name, password_hash, role, role_label, permissions_json, active)
-         VALUES (?, ?, ?, ?, ?, ?, 1)`
+        `INSERT INTO users (
+          username, display_name, password_hash, role, role_label, permissions_json,
+          active, base_salary, commission_rate, employment_status, resigned_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 'active', NULL)`
       )
-      .run(username, displayName, hashPassword(password), requestedRole, roleLabel, JSON.stringify(permissions));
+      .run(
+        username,
+        displayName,
+        hashPassword(password),
+        requestedRole,
+        roleLabel,
+        JSON.stringify(permissions),
+        baseSalary,
+        commissionRate
+      );
 
     const row = db
-      .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
       .get(info.lastInsertRowid) as Record<string, unknown>;
     const createdUser = mapUser(row);
     recordAuditLog({
@@ -776,7 +913,7 @@ app.post('/api/users', requireAuth, requirePermission('staff'), (req: AuthedRequ
       entityType: 'user',
       entityId: createdUser.id,
       entityLabel: `${createdUser.displayName} (@${createdUser.username})`,
-      details: `Created ${createdUser.roleLabel} account with ${createdUser.permissions.length} page permission(s).`,
+      details: `Created ${createdUser.roleLabel} account (Salary: ${createdUser.baseSalary}, Commission: ${createdUser.commissionRate}%, ${createdUser.permissions.length} permission(s)).`,
       actor,
     });
     res.status(201).json({ user: createdUser });
@@ -794,7 +931,7 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
   }
 
   const existing = db
-    .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active FROM users WHERE id = ?')
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
     .get(id) as Record<string, unknown> | undefined;
   if (!existing) {
     res.status(404).json({ error: 'User not found.' });
@@ -817,7 +954,44 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
     return;
   }
 
-  const active = req.body?.active !== undefined ? (req.body.active ? 1 : 0) : Number(existing.active);
+  const existingEmpStatus: EmploymentStatus =
+    String(existing.employment_status ?? 'active') === 'resigned' ? 'resigned' : 'active';
+  let nextEmpStatus: EmploymentStatus =
+    req.body?.employmentStatus === 'resigned'
+      ? 'resigned'
+      : req.body?.employmentStatus === 'active'
+        ? 'active'
+        : existingEmpStatus;
+
+  let active = req.body?.active !== undefined ? (req.body.active ? 1 : 0) : Number(existing.active);
+  if (nextEmpStatus === 'resigned') {
+    if (actor.id === id) {
+      res.status(400).json({ error: 'You cannot mark your own active session account as resigned.' });
+      return;
+    }
+    active = 0;
+  } else if (req.body?.employmentStatus === 'active' && req.body?.active === undefined) {
+    active = 1;
+  } else if (existingEmpStatus === 'resigned' && req.body?.active === true) {
+    nextEmpStatus = 'active';
+  }
+
+  const resignedAt =
+    nextEmpStatus === 'resigned'
+      ? existingEmpStatus === 'resigned' && existing.resigned_at
+        ? String(existing.resigned_at)
+        : new Date().toISOString()
+      : null;
+
+  const baseSalary =
+    req.body?.baseSalary !== undefined
+      ? roundMoney(cleanNum(req.body.baseSalary, 0))
+      : roundMoney(Number(existing.base_salary ?? 0));
+  const commissionRate =
+    req.body?.commissionRate !== undefined
+      ? roundMoney(Math.min(100, cleanNum(req.body.commissionRate, 0)))
+      : roundMoney(Number(existing.commission_rate ?? 0));
+
   const newPassword = req.body?.password ? String(req.body.password) : '';
 
   const currentPermissions = parseStoredPermissions(existing.role as UserRole, existing.permissions_json);
@@ -844,13 +1018,19 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
         ? cleanStr(req.body.roleLabel, 40) || 'Salesperson'
         : String(existing.role_label || '').trim() || 'Salesperson';
 
-  // Prevent locking out the last active admin
-  if (existing.role === 'admin' && (role !== 'admin' || active === 0)) {
+  // VelVora Owner / Admin accounts cannot be disabled or marked resigned
+  if (existing.role === 'admin' && (active === 0 || nextEmpStatus === 'resigned')) {
+    res.status(400).json({ error: 'VelVora Owner / Admin accounts cannot be disabled.' });
+    return;
+  }
+
+  // Prevent locking out the last active admin via role demotion
+  if (existing.role === 'admin' && role !== 'admin') {
     const adminCount = (
-      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1").get() as { c: number }
+      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1 AND employment_status != 'resigned'").get() as { c: number }
     ).c;
     if (adminCount <= 1) {
-      res.status(400).json({ error: 'Cannot disable or demote the last active admin.' });
+      res.status(400).json({ error: 'Cannot demote the last active admin.' });
       return;
     }
   }
@@ -861,38 +1041,64 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
       return;
     }
     db.prepare(
-      'UPDATE users SET display_name = ?, role = ?, role_label = ?, permissions_json = ?, active = ?, password_hash = ? WHERE id = ?'
+      `UPDATE users
+       SET display_name = ?, role = ?, role_label = ?, permissions_json = ?, active = ?,
+           base_salary = ?, commission_rate = ?, employment_status = ?, resigned_at = ?, password_hash = ?
+       WHERE id = ?`
     ).run(
       displayName,
       role,
       nextRoleLabel,
       JSON.stringify(nextPermissions),
       active,
+      baseSalary,
+      commissionRate,
+      nextEmpStatus,
+      resignedAt,
       hashPassword(newPassword),
       id
     );
   } else {
     db.prepare(
-      'UPDATE users SET display_name = ?, role = ?, role_label = ?, permissions_json = ?, active = ? WHERE id = ?'
+      `UPDATE users
+       SET display_name = ?, role = ?, role_label = ?, permissions_json = ?, active = ?,
+           base_salary = ?, commission_rate = ?, employment_status = ?, resigned_at = ?
+       WHERE id = ?`
     ).run(
       displayName,
       role,
       nextRoleLabel,
       JSON.stringify(nextPermissions),
       active,
+      baseSalary,
+      commissionRate,
+      nextEmpStatus,
+      resignedAt,
       id
     );
   }
 
+  if (existingEmpStatus !== nextEmpStatus) {
+    db.prepare('UPDATE salary_records SET employee_status = ? WHERE user_id = ?').run(nextEmpStatus, id);
+  }
+
   const updated = db
-    .prepare('SELECT id, username, display_name, role, role_label, permissions_json, active, created_at FROM users WHERE id = ?')
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
     .get(id) as Record<string, unknown>;
   const updatedUser = mapUser(updated);
   const changes: string[] = [];
   if (String(existing.role_label || '') !== updatedUser.roleLabel || existing.role !== updatedUser.role) {
     changes.push(`role -> ${updatedUser.roleLabel}`);
   }
-  if (Number(existing.active) !== (updatedUser.active ? 1 : 0)) {
+  if (roundMoney(Number(existing.base_salary ?? 0)) !== updatedUser.baseSalary) {
+    changes.push(`salary -> ${updatedUser.baseSalary}`);
+  }
+  if (roundMoney(Number(existing.commission_rate ?? 0)) !== updatedUser.commissionRate) {
+    changes.push(`commission -> ${updatedUser.commissionRate}%`);
+  }
+  if (existingEmpStatus !== updatedUser.employmentStatus) {
+    changes.push(updatedUser.employmentStatus === 'resigned' ? 'marked resigned (payroll preserved)' : 'reinstated active');
+  } else if (Number(existing.active) !== (updatedUser.active ? 1 : 0)) {
     changes.push(updatedUser.active ? 'reactivated' : 'disabled');
   }
   if (newPassword) {
@@ -902,7 +1108,7 @@ app.patch('/api/users/:id', requireAuth, requirePermission('staff'), (req: Authe
     changes.push(`${updatedUser.permissions.length} permission(s)`);
   }
   recordAuditLog({
-    action: 'staff_updated',
+    action: existingEmpStatus !== 'resigned' && updatedUser.employmentStatus === 'resigned' ? 'staff_resigned' : 'staff_updated',
     entityType: 'user',
     entityId: updatedUser.id,
     entityLabel: `${updatedUser.displayName} (@${updatedUser.username})`,
@@ -936,23 +1142,283 @@ app.delete('/api/users/:id', requireAuth, requirePermission('staff'), (req: Auth
   }
   if (existing.role === 'admin' && existing.active === 1) {
     const adminCount = (
-      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1").get() as { c: number }
+      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1 AND employment_status != 'resigned'").get() as { c: number }
     ).c;
     if (adminCount <= 1) {
       res.status(400).json({ error: 'Cannot delete the last active admin.' });
       return;
     }
   }
+  // Preserve all historical salary records and mark employee status as resigned before deleting user login
+  db.prepare("UPDATE salary_records SET employee_status = 'resigned' WHERE user_id = ?").run(id);
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
   recordAuditLog({
     action: 'staff_deleted',
     entityType: 'user',
     entityId: id,
     entityLabel: `${existing.display_name} (@${existing.username})`,
-    details: `Deleted ${existing.role_label || existing.role} staff account.`,
+    details: `Deleted ${existing.role_label || existing.role} login account (salary records preserved).`,
     actor,
   });
   res.json({ deleted: true });
+});
+
+// ============================================================================
+// PAYROLL, SALARY & COMMISSION ROUTES (STAFF PERMISSION OR ADMIN)
+// ============================================================================
+
+app.get('/api/payroll/summary', requireAuth, requirePermission('staff'), (req: Request, res: Response) => {
+  const defaults = getDefaultPayPeriodRange();
+  const rawFrom = cleanStr(req.query.from, 20);
+  const rawTo = cleanStr(req.query.to, 20);
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : defaults.from;
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : defaults.to;
+
+  const userRows = db
+    .prepare(
+      `SELECT ${USER_SELECT_COLS} FROM users
+       ORDER BY CASE WHEN employment_status = 'resigned' THEN 1 ELSE 0 END ASC, id ASC`
+    )
+    .all() as Record<string, unknown>[];
+
+  const employees: PayrollEmployeeSummary[] = userRows.map((row) => {
+    const u = mapUser(row);
+    const sales = computeEmployeePeriodSales(u.id, from, to);
+    const commissionEarned = roundMoney((sales.netSales * u.commissionRate) / 100);
+    const estimatedTotalPayable = roundMoney(u.baseSalary + commissionEarned);
+
+    const relRow = db
+      .prepare(
+        `SELECT COUNT(*) as c, MAX(released_at) as last_released_at
+         FROM salary_records
+         WHERE (user_id = ? OR LOWER(employee_username) = LOWER(?))
+           AND period_from <= ? AND period_to >= ?`
+      )
+      .get(u.id, u.username, to, from) as { c: number; last_released_at: string | null } | undefined;
+
+    return {
+      userId: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      role: u.role,
+      roleLabel: u.roleLabel,
+      active: u.active,
+      employmentStatus: u.employmentStatus,
+      resignedAt: u.resignedAt,
+      baseSalary: u.baseSalary,
+      commissionRate: u.commissionRate,
+      periodFrom: from,
+      periodTo: to,
+      billsCount: sales.billsCount,
+      grossSales: sales.grossSales,
+      returnsAmount: sales.returnsAmount,
+      netSales: sales.netSales,
+      commissionEarned,
+      estimatedTotalPayable,
+      releasedCountInPeriod: Number(relRow?.c ?? 0),
+      lastReleasedAt: relRow?.last_released_at ? normalizeIsoTimestamp(relRow.last_released_at) : null,
+    };
+  });
+
+  res.json({ from, to, employees });
+});
+
+app.get('/api/payroll/records', requireAuth, requirePermission('staff'), (req: Request, res: Response) => {
+  const search = cleanStr(req.query.search, 100);
+  const employeeKey = cleanStr(req.query.employeeKey, 80).toLowerCase();
+
+  // Build unified employee dropdown catalog (active + resigned + deleted staff with historical records)
+  const optionMap = new Map<string, PayrollEmployeeOption>();
+
+  const userRows = db
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users ORDER BY id ASC`)
+    .all() as Record<string, unknown>[];
+  for (const row of userRows) {
+    const u = mapUser(row);
+    const key = u.username.toLowerCase();
+    optionMap.set(key, {
+      key,
+      userId: u.id,
+      employeeName: u.displayName,
+      employeeUsername: u.username,
+      employeeRoleLabel: u.roleLabel,
+      employeeStatus: u.employmentStatus,
+      recordCount: 0,
+    });
+  }
+
+  const recordSummaryRows = db
+    .prepare(
+      `SELECT LOWER(employee_username) as uname_key,
+              employee_username,
+              employee_name,
+              employee_role_label,
+              employee_status,
+              user_id,
+              COUNT(*) as rec_count
+       FROM salary_records
+       GROUP BY LOWER(employee_username)
+       ORDER BY MAX(id) DESC`
+    )
+    .all() as Array<{
+      uname_key: string;
+      employee_username: string;
+      employee_name: string;
+      employee_role_label: string;
+      employee_status: string;
+      user_id: number | null;
+      rec_count: number;
+    }>;
+
+  for (const r of recordSummaryRows) {
+    const existing = optionMap.get(r.uname_key);
+    if (existing) {
+      existing.recordCount = Number(r.rec_count ?? 0);
+    } else {
+      optionMap.set(r.uname_key, {
+        key: r.uname_key,
+        userId: r.user_id != null ? Number(r.user_id) : null,
+        employeeName: r.employee_name,
+        employeeUsername: r.employee_username,
+        employeeRoleLabel: r.employee_role_label || 'Staff',
+        employeeStatus: r.employee_status === 'active' ? 'active' : 'resigned',
+        recordCount: Number(r.rec_count ?? 0),
+      });
+    }
+  }
+
+  const employees = Array.from(optionMap.values()).sort((a, b) => {
+    if (a.employeeStatus !== b.employeeStatus) {
+      return a.employeeStatus === 'active' ? -1 : 1;
+    }
+    return a.employeeName.localeCompare(b.employeeName);
+  });
+
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (employeeKey && employeeKey !== 'all') {
+    clauses.push('LOWER(employee_username) = ?');
+    params.push(employeeKey);
+  }
+  if (search) {
+    const like = `%${search}%`;
+    clauses.push(
+      '(employee_name LIKE ? OR employee_username LIKE ? OR employee_role_label LIKE ? OR slip_number LIKE ? OR pay_period_label LIKE ?)'
+    );
+    params.push(like, like, like, like, like);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const recordRows = db
+    .prepare(`SELECT * FROM salary_records ${where} ORDER BY id DESC`)
+    .all(...params) as Record<string, unknown>[];
+
+  res.json({
+    records: recordRows.map(mapSalaryRecord),
+    employees,
+  });
+});
+
+app.post('/api/payroll/release', requireAuth, requirePermission('staff'), (req: AuthedRequest, res: Response) => {
+  const actor = req.authUser!;
+  const userId = Number(req.body?.userId);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    res.status(400).json({ error: 'Valid staff user ID is required.' });
+    return;
+  }
+
+  const userRow = db
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?`)
+    .get(userId) as Record<string, unknown> | undefined;
+  if (!userRow) {
+    res.status(404).json({ error: 'Staff employee not found.' });
+    return;
+  }
+  const employee = mapUser(userRow);
+
+  const defaults = getDefaultPayPeriodRange();
+  const rawFrom = cleanStr(req.body?.periodFrom, 20);
+  const rawTo = cleanStr(req.body?.periodTo, 20);
+  const periodFrom = /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : defaults.from;
+  const periodTo = /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : defaults.to;
+  if (periodFrom > periodTo) {
+    res.status(400).json({ error: 'Pay period start date cannot be after end date.' });
+    return;
+  }
+
+  const payPeriodLabel =
+    cleanStr(req.body?.payPeriodLabel, 80) || `${periodFrom} to ${periodTo}`;
+  const baseSalary =
+    req.body?.baseSalary !== undefined && req.body?.baseSalary !== ''
+      ? roundMoney(cleanNum(req.body.baseSalary, 0))
+      : employee.baseSalary;
+  const commissionRate =
+    req.body?.commissionRate !== undefined && req.body?.commissionRate !== ''
+      ? roundMoney(Math.min(100, cleanNum(req.body.commissionRate, 0)))
+      : employee.commissionRate;
+  const bonus = roundMoney(cleanNum(req.body?.bonus, 0));
+  const deductions = roundMoney(cleanNum(req.body?.deductions, 0));
+  const paymentMethod: SalaryPaymentMethod =
+    req.body?.paymentMethod === 'bank' ? 'bank' : 'cash';
+  const notes = cleanStr(req.body?.notes, 300);
+
+  // Authoritatively compute sales & commission from database records
+  const sales = computeEmployeePeriodSales(employee.id, periodFrom, periodTo);
+  const commissionEarned = roundMoney((sales.netSales * commissionRate) / 100);
+  const netPayable = roundMoney(Math.max(0, baseSalary + commissionEarned + bonus - deductions));
+
+  const slipNumber = generateSalarySlipNumber();
+  const info = db
+    .prepare(
+      `INSERT INTO salary_records (
+        slip_number, user_id, employee_name, employee_username, employee_role_label, employee_status,
+        pay_period_label, period_from, period_to,
+        base_salary, bills_count, gross_sales, returns_amount, net_sales,
+        commission_rate, commission_earned, bonus, deductions, net_payable,
+        payment_method, notes, released_by_id, released_by_name
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      slipNumber,
+      employee.id,
+      employee.displayName,
+      employee.username,
+      employee.roleLabel,
+      employee.employmentStatus,
+      payPeriodLabel,
+      periodFrom,
+      periodTo,
+      baseSalary,
+      sales.billsCount,
+      sales.grossSales,
+      sales.returnsAmount,
+      sales.netSales,
+      commissionRate,
+      commissionEarned,
+      bonus,
+      deductions,
+      netPayable,
+      paymentMethod,
+      notes,
+      actor.id,
+      actor.displayName
+    );
+
+  const inserted = db
+    .prepare('SELECT * FROM salary_records WHERE id = ?')
+    .get(info.lastInsertRowid) as Record<string, unknown>;
+  const record = mapSalaryRecord(inserted);
+
+  recordAuditLog({
+    action: 'salary_released',
+    entityType: 'salary',
+    entityId: record.id,
+    entityLabel: `${record.slipNumber} · ${record.employeeName}`,
+    details: `Released salary for ${record.payPeriodLabel}: Base ${record.baseSalary}, Commission ${record.commissionEarned} (${record.commissionRate}% on ${record.netSales}), Net Paid ${record.netPayable} via ${record.paymentMethod.toUpperCase()}.`,
+    actor,
+  });
+
+  res.status(201).json({ record });
 });
 
 // ============================================================================
@@ -2839,7 +3305,7 @@ app.get('/api/audit-logs', requireAuth, requirePermission('audit-log'), (req: Re
 
   if (action && action !== 'all') {
     if (action === 'staff') {
-      clauses.push("action IN ('staff_created', 'staff_updated', 'staff_deleted')");
+      clauses.push("action IN ('staff_created', 'staff_updated', 'staff_resigned', 'staff_deleted', 'salary_released')");
     } else {
       clauses.push('action = ?');
       params.push(action);
