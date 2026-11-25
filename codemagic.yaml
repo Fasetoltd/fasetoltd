@@ -1,0 +1,34 @@
+workflows:
+  android-apk-workflow:
+    name: VelVora POS Android Debug APK
+    max_build_duration: 60
+    instance_type: linux_x2
+    environment:
+      node: 22
+      java: 21
+    scripts:
+      - name: Install dependencies
+        script: |
+          npm install
+          if ! node -e "require.resolve('@capacitor/android')" 2>/dev/null; then
+            npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          fi
+          if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ] && [ ! -f "capacitor.config.js" ]; then
+            npx cap init "VelVora POS" "com.velvora.pos" --web-dir dist
+          fi
+      - name: Build web bundle
+        script: |
+          npm run build
+      - name: Add Android platform if missing
+        script: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+      - name: Sync Capacitor Android project
+        script: |
+          npx cap sync android
+      - name: Build Android Debug APK
+        script: |
+          cd android && chmod +x gradlew && ./gradlew assembleDebug
+    artifacts:
+      - android/app/build/outputs/apk/debug/*.apk
