@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Calendar, FileDown, Printer, RefreshCw, User } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
-import { generateSalesReportPdf } from '../lib/pdfReport.ts';
 import type { AnalyticsReport, Bill, StoreSettings } from '../types/pos.ts';
 
 interface DashboardViewProps {
@@ -59,7 +58,7 @@ export function DashboardView({
     if (!report) return;
     setExportingPdf(true);
     try {
-      await generateSalesReportPdf(report, settings);
+      await (await import('../lib/pdfReport.ts')).generateSalesReportPdf(report, settings);
       onNotify('VelVora Sales Report PDF downloaded.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not generate PDF.', 'error');

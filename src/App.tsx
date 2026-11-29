@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BarChart3,
@@ -51,19 +51,40 @@ import type {
   DevicePrinterConfig,
 } from './lib/thermalPrinter.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
-import { DashboardView } from './components/DashboardView.tsx';
 import { NewBillView } from './components/NewBillView.tsx';
-import { ProductsView } from './components/ProductsView.tsx';
-import { BillsView } from './components/BillsView.tsx';
-import { ReturnsView } from './components/ReturnsView.tsx';
-import { CustomersView } from './components/CustomersView.tsx';
-import { StaffView } from './components/StaffView.tsx';
-import { AuditLogView } from './components/AuditLogView.tsx';
-import { PrinterAndHostingView } from './components/PrinterAndHostingView.tsx';
 import { ThermalReceipt } from './components/ThermalReceipt.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { SwitchAccountModal } from './components/SwitchAccountModal.tsx';
+
+// Heavy screens are loaded on demand so the first screen (login / new sale) opens faster.
+const DashboardView = lazy(() => import('./components/DashboardView.tsx').then((m) => ({ default: m.DashboardView })));
+const ProductsView = lazy(() => import('./components/ProductsView.tsx').then((m) => ({ default: m.ProductsView })));
+const BillsView = lazy(() => import('./components/BillsView.tsx').then((m) => ({ default: m.BillsView })));
+const ReturnsView = lazy(() => import('./components/ReturnsView.tsx').then((m) => ({ default: m.ReturnsView })));
+const CustomersView = lazy(() => import('./components/CustomersView.tsx').then((m) => ({ default: m.CustomersView })));
+const StaffView = lazy(() => import('./components/StaffView.tsx').then((m) => ({ default: m.StaffView })));
+const AuditLogView = lazy(() => import('./components/AuditLogView.tsx').then((m) => ({ default: m.AuditLogView })));
+const PrinterAndHostingView = lazy(() => import('./components/PrinterAndHostingView.tsx').then((m) => ({ default: m.PrinterAndHostingView })));
+
+function preloadLazyViews(): void {
+  void import('./components/DashboardView.tsx');
+  void import('./components/ProductsView.tsx');
+  void import('./components/BillsView.tsx');
+  void import('./components/ReturnsView.tsx');
+  void import('./components/CustomersView.tsx');
+  void import('./components/StaffView.tsx');
+  void import('./components/AuditLogView.tsx');
+  void import('./components/PrinterAndHostingView.tsx');
+}
+
+function ViewFallback() {
+  return (
+    <div className="flex items-center justify-center py-24">
+      <div className="w-8 h-8 rounded-full border-2 border-[#E9DFD9] border-t-[#6B1E33] animate-spin" />
+    </div>
+  );
+}
 import {
   VELVORA_LOGO_PATH,
   canViewWholesalePrice,
@@ -406,6 +427,11 @@ export default function App() {
     if (!signedInUserId) return;
 
     hydrateFromLocalCache();
+
+    // Warm up the other screens in the background once the user is in.
+    const idle = (window as Window & { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
+    if (idle) idle(preloadLazyViews);
+    else window.setTimeout(preloadLazyViews, 1500);
 
     if (hasPendingOfflineMutations() && navigator.onLine) {
       void runOfflineSync(true);
@@ -826,6 +852,7 @@ export default function App() {
 
         {/* Active View Content */}
         <main className="flex-1 p-4 lg:p-7 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto">
+          <Suspense fallback={<ViewFallback />}>
           {effectiveTab === 'dashboard' && canDashboard && (
             <DashboardView
               settings={settings}
@@ -1025,6 +1052,7 @@ export default function App() {
               onNotify={notify}
             />
           )}
+          </Suspense>
         </main>
       </div>
 
