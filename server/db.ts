@@ -222,6 +222,8 @@ export function openDatabase(): Database.Database {
 
     CREATE INDEX IF NOT EXISTS idx_products_rack ON products(rack);
     CREATE INDEX IF NOT EXISTS idx_bills_created_at ON bills(created_at);
+    CREATE INDEX IF NOT EXISTS idx_bill_items_bill_id ON bill_items(bill_id);
+    CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items(return_id);
     CREATE INDEX IF NOT EXISTS idx_bills_status ON bills(status);
     CREATE INDEX IF NOT EXISTS idx_print_jobs_status ON print_jobs(status);
     CREATE INDEX IF NOT EXISTS idx_returns_bill_id ON returns(bill_id);

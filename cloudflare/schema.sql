@@ -214,6 +214,9 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_username ON audit_logs(actor_use
 CREATE INDEX IF NOT EXISTS idx_salary_records_user_id ON salary_records(user_id);
 CREATE INDEX IF NOT EXISTS idx_salary_records_username ON salary_records(employee_username);
 CREATE INDEX IF NOT EXISTS idx_salary_records_released_at ON salary_records(released_at);
+-- Speed: loading bill/return line items by parent id
+CREATE INDEX IF NOT EXISTS idx_bill_items_bill_id ON bill_items(bill_id);
+CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items(return_id);
 
 INSERT OR IGNORE INTO settings (
   id, store_name, tagline, address, phone,
